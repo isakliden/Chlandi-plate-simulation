@@ -75,7 +75,9 @@ final class IOSAudioEngine: ObservableObject {
         if let o = interruptionObserver { NotificationCenter.default.removeObserver(o) }
         if let o = routeObserver { NotificationCenter.default.removeObserver(o) }
         positionTimer?.invalidate()
-        tearDownTempFile()
+        if let url = localTempFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func updateSynthParams(

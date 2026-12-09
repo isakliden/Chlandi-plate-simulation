@@ -43,7 +43,7 @@ final class AudioRingBuffer: @unchecked Sendable {
 
     func push(samples: UnsafeBufferPointer<Float>) {
         guard !samples.isEmpty else { return }
-        lock.withLock { state in
+        lock.withLockUnchecked { state in
             for sample in samples {
                 if state.count == state.capacity {
                     state.readIdx = (state.readIdx + 1) % state.capacity
@@ -58,7 +58,7 @@ final class AudioRingBuffer: @unchecked Sendable {
 
     func drain(into output: inout [Float], maxCount: Int) {
         guard maxCount > 0 else { return }
-        lock.withLock { state in
+        lock.withLockUnchecked { state in
             let toRead = min(state.count, maxCount)
             guard toRead > 0 else { return }
             let firstChunk = min(toRead, state.capacity - state.readIdx)
