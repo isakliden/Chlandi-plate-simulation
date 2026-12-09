@@ -1,8 +1,6 @@
-mod audio;
+pub use chladni_core::{audio, physics, types};
 mod gui;
-mod physics;
 mod render;
-mod types;
 
 use gui::app::ChladniApp;
 

@@ -6,13 +6,26 @@ description = "Real-time GPU compute Chladni plate cymatics audio visualizer"
 license = "MIT"
 readme = "README.md"
 
+[lib]
+name = "chladni_core"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "chladni_visualizer"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:egui", "dep:egui-wgpu", "dep:wgpu", "dep:cpal", "dep:rtrb"]
+
 [dependencies]
-eframe = { version = "0.37", features = ["wgpu"] }
-egui = "0.37"
-egui-wgpu = "0.37"
-wgpu = "30"
-cpal = "0.18"
-rtrb = "0.4"
+eframe = { version = "0.37", features = ["wgpu"], optional = true }
+egui = { version = "0.37", optional = true }
+egui-wgpu = { version = "0.37", optional = true }
+wgpu = { version = "30", optional = true }
+cpal = { version = "0.18", optional = true }
+rtrb = { version = "0.4", optional = true }
 rustfft = "6.4"
 bytemuck = { version = "1.24", features = ["derive"] }
 rand = { version = "0.8", features = ["small_rng"] }

@@ -1,0 +1,79 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ios-port, main]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Xcode Developer Directory
+        run: |
+          if [ -d /Applications/Xcode.app/Contents/Developer ]; then
+            sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+          fi
+          sudo xcodebuild -license accept || true
+
+      - name: Install Rust & iOS Target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: clippy
+
+      - name: Test & Lint Rust Core Library
+        run: |
+          cargo test --no-default-features --lib -- --nocapture
+          cargo clippy --no-default-features --lib -- -D warnings
+
+      - name: Build Rust Static Library for iOS (arm64)
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+          CARGO_PROFILE_RELEASE_PANIC: unwind
+        run: |
+          cargo build --release --no-default-features --target aarch64-apple-ios --lib
+          mkdir -p ios/Vendor
+          cp target/aarch64-apple-ios/release/libchladni_core.a ios/Vendor/libchladni_core.a
+
+      - name: Ensure XcodeGen & Metal Toolchain
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk iphoneos metal --version
+
+      - name: Generate Xcode Project & Build Unsigned App
+        run: |
+          cd ios
+          xcodegen generate
+          xcodebuild \
+            -project ChladniVisualizer.xcodeproj \
+            -scheme ChladniVisualizer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          rm -rf ios/Payload ChladniVisualizer-unsigned.ipa
+          mkdir -p ios/Payload
+          cp -R ios/build/Release-iphoneos/ChladniVisualizer.app ios/Payload/
+          cd ios
+          zip -qry ../ChladniVisualizer-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChladniVisualizer-unsigned-ipa
+          path: ChladniVisualizer-unsigned.ipa
+          if-no-files-found: error

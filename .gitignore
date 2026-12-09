@@ -15,3 +15,8 @@ presets.json
 *.log
 *.pdb
 *.bak
+ios/*.xcodeproj/
+ios/Vendor/
+ios/build/
+ios/Payload/
+*.ipa

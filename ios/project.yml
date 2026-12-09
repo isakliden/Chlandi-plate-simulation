@@ -1,0 +1,40 @@
+name: ChladniVisualizer
+options:
+  bundleIdPrefix: com.chladni
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+targets:
+  ChladniVisualizer:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ChladniVisualizer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chladni.visualizer
+        PRODUCT_NAME: ChladniVisualizer
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ChladniVisualizer/Info.plist
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ARCHS: arm64
+        SWIFT_OBJC_BRIDGING_HEADER: ChladniVisualizer/Bridge/ChladniVisualizer-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/ChladniVisualizer/Bridge"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lchladni_core"
+        DEAD_CODE_STRIPPING: YES
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: UniformTypeIdentifiers.framework
