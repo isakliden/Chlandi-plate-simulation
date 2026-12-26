@@ -1,7 +1,7 @@
 //! The program itself: windows, keys, the frame loop and what is remembered.
 
 use crate::audio::capture::Listener;
-use crate::presets::store::{Settings, Store};
+use crate::presets::store::{Settings, Store, ALL_SCREENS};
 use crate::render::{gpu::Gpu, paint::Painter, scene::Output, scene::Scene};
 use crate::shuffle::Shuffle;
 use crate::sim::{look::Look, look::MIN_GRAINS, motion::Motion};
@@ -26,7 +26,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Fullscreen, Icon, Window, WindowId};
+use winit::window::{Fullscreen, Icon, Window, WindowId, WindowLevel};
 
 /// How long a change of preset takes, by hand and by shuffle.
 const FADE_BY_HAND: f32 = 0.7;
@@ -180,6 +180,32 @@ struct Monitor {
     hz: f32,
 }
 
+const LEAST_GRAINS: f32 = 0.4;
+
+/// The share of the chosen grains to draw next. `ms` is what a frame takes,
+/// `sand` the part of it that shrinks with fewer grains, `room` the time there is.
+fn allowed_grains(now: f32, ms: f32, sand: f32, room: f32) -> f32 {
+    if ms > room * 0.75 {
+        // Below this the picture falls apart, which is worse than a few
+        // frames less. Trails and glow cost the same however few grains.
+        let fits = (room * 0.65 - (ms - sand)) / sand.max(0.01);
+        (now * fits.clamp(0.6, 1.0)).max(LEAST_GRAINS)
+    } else if ms < room * 0.55 {
+        (now * 1.12).min(1.0)
+    } else {
+        now
+    }
+}
+
+/// The smallest box around `[x, y, width, height]` boxes.
+fn around(areas: impl Iterator<Item = [i32; 4]>) -> [i32; 4] {
+    let both = |a: [i32; 4], b: [i32; 4]| {
+        let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+        [x, y, (a[0] + a[2]).max(b[0] + b[2]) - x, (a[1] + a[3]).max(b[1] + b[3]) - y]
+    };
+    areas.reduce(both).unwrap_or([0, 0, 1280, 720])
+}
+
 struct App {
     proxy: EventLoopProxy<tray::Command>,
     store: Store,
@@ -207,6 +233,8 @@ struct App {
     started: Instant,
     cursor_hidden: bool,
     hidden: bool,
+    /// The window covers several monitors right now.
+    spanning: bool,
     /// Print measurements, for testing.
     stats: bool,
     never_pause: bool,
@@ -244,6 +272,7 @@ impl App {
             started: now,
             cursor_hidden: false,
             hidden: false,
+            spanning: false,
             stats: false,
             never_pause: false,
             failed: None,
@@ -408,6 +437,11 @@ impl App {
                 self.say("Built-in looks are back");
             }
             Action::Fullscreen => self.set_fullscreen(!self.settings.fullscreen),
+            Action::FullscreenOn { all } => {
+                self.settings.fullscreen_all = all;
+                self.look_up_monitors(events);
+                self.set_fullscreen(true);
+            }
             Action::Wallpaper => {
                 if self.graphics.as_ref().is_some_and(|g| g.wallpaper.is_some()) {
                     self.stop_wallpaper();
@@ -428,10 +462,52 @@ impl App {
     }
 
     fn set_fullscreen(&mut self, on: bool) {
+        let all = on && self.settings.fullscreen_all && self.monitors.len() > 1;
+        let was_all = std::mem::replace(&mut self.spanning, all);
         self.settings.fullscreen = on;
-        if let Some(g) = &self.graphics {
-            g.main.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        let Some(g) = &self.graphics else { return };
+        let w = &g.main.window;
+        if all {
+            // Windows only knows full screen on one monitor, so this is a
+            // window without a frame, as big as the whole desktop.
+            let [x, y, width, height] = self.desktop();
+            w.set_fullscreen(None);
+            w.set_maximized(false);
+            w.set_decorations(false);
+            w.set_outer_position(PhysicalPosition::new(x, y));
+            let _ = w.request_inner_size(PhysicalSize::new(width as u32, height as u32));
+            w.set_window_level(WindowLevel::AlwaysOnTop);
+            return;
         }
+        if was_all {
+            w.set_window_level(WindowLevel::Normal);
+            w.set_decorations(true);
+            let [width, height] = self.settings.window_size;
+            let _ = w.request_inner_size(PhysicalSize::new(width, height));
+            if let Some([x, y]) = self.settings.window_at {
+                w.set_outer_position(PhysicalPosition::new(x, y));
+            }
+            w.set_maximized(self.settings.maximized);
+        }
+        w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+    }
+
+    /// The smallest box around all monitors.
+    fn desktop(&self) -> [i32; 4] {
+        around(self.monitors.iter().map(|m| m.area))
+    }
+
+    /// The monitor the mouse is on, in the window's own points. Controls in
+    /// the middle of a spanning window would sit on the gap between monitors.
+    fn screen_for_controls(&self) -> Option<egui::Rect> {
+        let g = self.graphics.as_ref().filter(|_| self.spanning)?;
+        let at = g.main.window.inner_position().ok()?;
+        let (x, y) = (self.mouse.x as i32 + at.x, self.mouse.y as i32 + at.y);
+        let inside = |m: &&Monitor| (m.area[0]..m.area[0] + m.area[2]).contains(&x) && (m.area[1]..m.area[1] + m.area[3]).contains(&y);
+        let [left, top, width, height] = self.monitors.iter().find(inside).or(self.monitors.first())?.area;
+        let scale = g.controls.ctx.pixels_per_point();
+        let min = egui::pos2((left - at.x) as f32, (top - at.y) as f32) / scale;
+        Some(egui::Rect::from_min_size(min, egui::vec2(width as f32, height as f32) / scale))
     }
 
     // -------------------------------------------------- video
@@ -471,8 +547,12 @@ impl App {
 
     fn start_wallpaper(&mut self, events: &ActiveEventLoop, monitor: Option<String>) {
         self.look_up_monitors(events);
-        let Some(m) = self.monitors.iter().find(|m| Some(&m.name) == monitor.as_ref()).or(self.monitors.first()) else { return };
-        let (name, area) = (m.name.clone(), m.area);
+        let (name, area) = if monitor.as_deref() == Some(ALL_SCREENS) {
+            (ALL_SCREENS.to_owned(), self.desktop())
+        } else {
+            let Some(m) = self.monitors.iter().find(|m| Some(&m.name) == monitor.as_ref()).or(self.monitors.first()) else { return };
+            (m.name.clone(), m.area)
+        };
         self.stop_wallpaper();
         let proxy = self.proxy.clone();
         let shuffling = self.settings.shuffle;
@@ -503,7 +583,8 @@ impl App {
                 g.wallpaper = Some(w);
                 self.settings.wallpaper_monitor = Some(name.clone());
                 self.settings.wallpaper = true;
-                self.say(format!("Wallpaper on {name}. Close this window to leave only the wallpaper."));
+                let place = if name == ALL_SCREENS { "all screens" } else { &name };
+                self.say(format!("Wallpaper on {place}. Close this window to leave only the wallpaper."));
             }
             Err(e) => {
                 self.settings.wallpaper = false;
@@ -568,11 +649,15 @@ impl App {
                 }
             }
             if let Some(b) = &mut g.wallpaper {
-                b.covered = !self.never_pause && wallpaper::covered(b.area);
-                let moved = !events.available_monitors().any(|m| {
+                let mut screens = events.available_monitors().map(|m| {
                     let (at, size) = (m.position(), m.size());
-                    b.area == [at.x, at.y, size.width as i32, size.height as i32]
+                    [at.x, at.y, size.width as i32, size.height as i32]
                 });
+                let all = b.monitor == ALL_SCREENS;
+                let moved = if all { around(screens) != b.area } else { !screens.any(|s| s == b.area) };
+                // Across all screens it is worth drawing while any is in sight.
+                let hidden = if all { self.monitors.iter().all(|m| wallpaper::covered(m.area)) } else { wallpaper::covered(b.area) };
+                b.covered = !self.never_pause && hidden;
                 if moved || !wallpaper::alive(b.pane.handle()) {
                     again = Some(b.monitor.clone());
                 }
@@ -589,9 +674,10 @@ impl App {
         let s = self.listener.status();
         let f = self.listener.at(self.listener.now());
         eprintln!(
-            "fps {:.0} gpu {:.1} ms allowed {:.2} size {:?} main {} wall {} preset '{}' {:?} '{}' bass {:.2} kicks {:.1}",
+            "fps {:.0} gpu {:.1} ms (sand {:.1}) allowed {:.2} size {:?} main {} wall {} preset '{}' {:?} '{}' bass {:.2} kicks {:.1}",
             self.fps,
             g.scene.timer.as_ref().map_or(0.0, |t| t.milliseconds()),
+            g.scene.timer.as_ref().map_or(0.0, |t| t.sand_milliseconds()),
             self.allowed,
             g.scene.size(),
             self.main_visible(),
@@ -623,13 +709,8 @@ impl App {
             self.allowed = 1.0;
             return;
         }
-        let ms = self.graphics.as_ref().and_then(|g| g.scene.timer.as_ref()).map_or(0.0, |t| t.milliseconds());
-        let room = 1000.0 / hz.clamp(30.0, 360.0);
-        if ms > room * 0.75 {
-            self.allowed = (self.allowed * (room * 0.6 / ms).max(0.6)).max(0.02);
-        } else if ms < room * 0.5 {
-            self.allowed = (self.allowed * 1.12).min(1.0);
-        }
+        let Some(t) = self.graphics.as_ref().and_then(|g| g.scene.timer.as_ref()) else { return };
+        self.allowed = allowed_grains(self.allowed, t.milliseconds(), t.sand_milliseconds(), 1000.0 / hz.clamp(30.0, 360.0));
     }
 
     fn frame(&mut self, events: &ActiveEventLoop) {
@@ -672,6 +753,7 @@ impl App {
         let look = self.shown_look();
 
         let modified = self.modified();
+        let screen = self.screen_for_controls();
         let Some(g) = &mut self.graphics else { return };
         let area = |s: [u32; 2]| s[0] as u64 * s[1] as u64;
         // One picture for both places, as sharp as the bigger one needs.
@@ -709,6 +791,7 @@ impl App {
                     fullscreen: self.settings.fullscreen,
                     wallpaper: g.wallpaper.is_some(),
                     monitors: &names,
+                    screen,
                     recording: self.recorder.as_ref().map(|r| r.seconds),
                     fps: self.fps,
                     gpu_ms: g.scene.timer.as_ref().map_or(0.0, |t| t.milliseconds()),
@@ -778,8 +861,11 @@ impl App {
 
     fn current_hz(&self) -> f32 {
         let Some(g) = &self.graphics else { return 60.0 };
+        let fastest = self.monitors.iter().map(|m| m.hz).fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.max(b))));
         let shown = if self.main_visible() {
             g.main.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|v| v as f32 / 1000.0)
+        } else if g.wallpaper.as_ref().is_some_and(|w| w.monitor == ALL_SCREENS) {
+            fastest
         } else {
             g.wallpaper.as_ref().and_then(|w| self.monitors.iter().find(|m| m.name == w.monitor)).map(|m| m.hz)
         };
@@ -904,6 +990,11 @@ impl ApplicationHandler<tray::Command> for App {
                 }
             }
             WindowEvent::Resized(size) => g.main.resize(&g.gpu, size),
+            // Above the taskbar while in use, but never in the way of another
+            // program that was switched to.
+            WindowEvent::Focused(focused) if self.spanning => {
+                g.main.window.set_window_level(if focused { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 // Windows also reports a move when only the window changed.
                 let far = (position.x - self.mouse.x).hypot(position.y - self.mouse.y);
@@ -972,5 +1063,34 @@ impl ApplicationHandler<tray::Command> for App {
                 let _ = TerminateProcess(GetCurrentProcess(), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allowed_grains, around, LEAST_GRAINS};
+
+    /// Runs the limiter against a card with fixed and per-grain costs.
+    fn settles_at(fixed: f32, sand: f32, room: f32) -> f32 {
+        (0..60).fold(1.0, |now, _| allowed_grains(now, fixed + sand * now, sand * now, room))
+    }
+
+    #[test]
+    fn grain_limit() {
+        assert_eq!(settles_at(1.0, 2.0, 6.9), 1.0);
+        // Much sand: cut until it fits.
+        let some = settles_at(1.0, 8.0, 6.9);
+        assert!(some > 0.4 && 1.0 + 8.0 * some < 6.9 * 0.76, "{some}");
+        // The rest alone is too slow: do not throw the sand away for nothing.
+        assert_eq!(settles_at(6.5, 1.0, 6.9), LEAST_GRAINS);
+    }
+
+    #[test]
+    fn box_around_uneven_monitors() {
+        // A small monitor left of a bigger one that starts higher up.
+        assert_eq!(around([[0, 0, 1920, 1080], [1920, -243, 2560, 1440]].into_iter()), [0, -243, 4480, 1440]);
+        // One on the left, with negative positions.
+        assert_eq!(around([[0, 0, 100, 100], [-50, 20, 50, 200]].into_iter()), [-50, 0, 150, 220]);
+        assert_eq!(around([[5, 6, 70, 80]].into_iter()), [5, 6, 70, 80]);
     }
 }

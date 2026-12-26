@@ -68,7 +68,8 @@ impl Gpu {
 
 const SLOTS: usize = 4;
 
-/// Reads the card's own clock at the start and end of a frame. Results arrive
+/// Reads the card's own clock at the start of a frame, after the sand and at
+/// the end. Results arrive
 /// a few frames late and never make the program wait.
 pub struct GpuTimer {
     queries: wgpu::QuerySet,
@@ -76,6 +77,7 @@ pub struct GpuTimer {
     slots: [Slot; SLOTS],
     period_ns: f32,
     last_ms: Arc<AtomicU32>,
+    last_sand_ms: Arc<AtomicU32>,
 }
 
 struct Slot {
@@ -91,7 +93,7 @@ impl GpuTimer {
         let buffer = |usage| {
             gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("timer"),
-                size: 16,
+                size: 24,
                 usage,
                 mapped_at_creation: false,
             })
@@ -100,7 +102,7 @@ impl GpuTimer {
             queries: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("timer"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 2,
+                count: 3,
             }),
             resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
             slots: std::array::from_fn(|_| Slot {
@@ -109,6 +111,7 @@ impl GpuTimer {
             }),
             period_ns: gpu.queue.get_timestamp_period(),
             last_ms: Arc::default(),
+            last_sand_ms: Arc::default(),
         })
     }
 
@@ -116,7 +119,7 @@ impl GpuTimer {
         wgpu::ComputePassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(0),
-            end_of_pass_write_index: None,
+            end_of_pass_write_index: Some(1),
         }
     }
 
@@ -124,15 +127,15 @@ impl GpuTimer {
         wgpu::ComputePassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: None,
-            end_of_pass_write_index: Some(1),
+            end_of_pass_write_index: Some(2),
         }
     }
 
     /// Call after the last pass. Returns the slot for [`GpuTimer::collect`].
     pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
         let i = self.slots.iter().position(|s| !s.busy.load(Ordering::Acquire))?;
-        encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.slots[i].buffer, 0, 16);
+        encoder.resolve_query_set(&self.queries, 0..3, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.slots[i].buffer, 0, 24);
         self.slots[i].busy.store(true, Ordering::Release);
         Some(i)
     }
@@ -140,14 +143,15 @@ impl GpuTimer {
     /// Call after the commands were submitted.
     pub fn collect(&self, slot: usize) {
         let (buffer, busy) = (self.slots[slot].buffer.clone(), Arc::clone(&self.slots[slot].busy));
-        let (last, period) = (Arc::clone(&self.last_ms), self.period_ns);
+        let (last, sand, period) = (Arc::clone(&self.last_ms), Arc::clone(&self.last_sand_ms), self.period_ns);
         self.slots[slot].buffer.map_async(wgpu::MapMode::Read, .., move |result| {
             if result.is_ok() {
                 if let Ok(view) = buffer.get_mapped_range(..) {
                     let t: &[u64] = bytemuck::cast_slice(&view);
-                    let ms = t[1].saturating_sub(t[0]) as f32 * period / 1e6;
-                    if ms < 1000.0 {
-                        last.store(ms.to_bits(), Ordering::Relaxed);
+                    let ms = |to: usize| t[to].saturating_sub(t[0]) as f32 * period / 1e6;
+                    if ms(2) < 1000.0 {
+                        last.store(ms(2).to_bits(), Ordering::Relaxed);
+                        sand.store(ms(1).to_bits(), Ordering::Relaxed);
                     }
                 }
                 buffer.unmap();
@@ -158,5 +162,10 @@ impl GpuTimer {
 
     pub fn milliseconds(&self) -> f32 {
         f32::from_bits(self.last_ms.load(Ordering::Relaxed))
+    }
+
+    /// The part of [`GpuTimer::milliseconds`] that depends on the grain count.
+    pub fn sand_milliseconds(&self) -> f32 {
+        f32::from_bits(self.last_sand_ms.load(Ordering::Relaxed))
     }
 }

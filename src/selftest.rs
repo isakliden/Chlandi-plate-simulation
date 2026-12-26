@@ -135,6 +135,7 @@ pub fn main(what: &str, folder: &Path) -> Result<(), String> {
             }
         }
         "ui" => ui_pictures(&gpu, folder),
+        "cost" => costs(&gpu),
         "speed" => {
             for grains in [1_000_000, 2_000_000, 4_000_000] {
                 let shot = Shot { look: Look { grains, ..look.clone() }, size: [2560, 1440], seconds: 1.5, ..base("speed") };
@@ -198,7 +199,7 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
     });
     let view = target.create_view(&Default::default());
     type Setup = fn(&mut UiState, &mut Settings, &mut Status);
-    let pages: [(&str, usize, Setup); 9] = [
+    let pages: [(&str, usize, Setup); 11] = [
         ("sound", 0, |_, _, _| {}),
         ("sources", 0, |u, _, _| u.sources_open = true),
         ("motion", 1, |u, _, _| u.tab = Tab::Motion),
@@ -213,6 +214,8 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
             u.popup = Some(Popup::Shuffle);
             s.shuffle = true;
         }),
+        ("wallpaper", 0, |u, _, _| u.popup = Some(Popup::Wallpaper)),
+        ("fullscreen", 0, |u, _, _| u.popup = Some(Popup::Fullscreen)),
         ("save", 7, |u, _, s| {
             u.open_save("Ink");
             u.say("Saved as My look");
@@ -262,6 +265,7 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
                         fullscreen: false,
                         wallpaper: false,
                         monitors: &monitors,
+                        screen: None,
                         recording: (name == "sources").then_some(75.0),
                         fps: 60.0,
                         gpu_ms: 4.8,
@@ -276,5 +280,47 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
         }
         let rgba = readback::read_picture(gpu, &target);
         let _ = readback::save_png(&folder.join(format!("ui_{name}.png")), &rgba, size[0], size[1]);
+    }
+}
+
+/// Finds what each part of a frame costs by leaving parts out.
+fn costs(gpu: &Gpu) {
+    for (grains, full) in [(1_000_000u32, [2560u32, 1440]), (4_000_000, [2560, 1440]), (1_000_000, [4480, 1440]), (1_000_000, [2240, 720])] {
+        let mut scene = Scene::new(gpu);
+        let mut motion = Motion::default();
+        let look = Look { grains, ..Look::default() };
+        let sound = Features { bass: 0.7, bass_hz: 55.0, mid_hz: 500.0, presence: 1.0, ..Default::default() };
+        // Milliseconds for one kind of frame, the middle one of many.
+        let mut time = |scene: &mut Scene, size: [u32; 2], grains: u32, steps: u32| {
+            scene.resize(gpu, size);
+            let mut all = Vec::new();
+            for _ in 0..90 {
+                let mut plan = motion.advance(1.0 / 60.0, &sound, &look, size, grains);
+                plan.steps = steps;
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let slot = scene.simulate(gpu, &mut encoder, &plan);
+                gpu.queue.submit([encoder.finish()]);
+                if let (Some(t), Some(slot)) = (&scene.timer, slot) {
+                    t.collect(slot);
+                }
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                all.push(scene.timer.as_ref().map_or(0.0, |t| t.milliseconds()));
+            }
+            all.sort_by(f32::total_cmp);
+            all[all.len() / 2]
+        };
+        for _ in 0..3 {
+            time(&mut scene, full, grains, 2);
+        }
+        let two = time(&mut scene, full, grains, 2);
+        let one = time(&mut scene, full, grains, 1);
+        let none = time(&mut scene, full, grains, 0);
+        let empty = time(&mut scene, full, 1, 0);
+        let plate = time(&mut scene, [64, 36], 1, 0);
+        println!("{grains} grains at {}x{}, 60 fps: {two:.2} ms in total", full[0], full[1]);
+        println!("  plate pattern           {plate:.2}");
+        println!("  trails and glow         {:.2}", empty - plate);
+        println!("  drawing the grains      {:.2}", none - empty);
+        println!("  moving them, two steps  {:.2} (first {:.2}, second {:.2})", two - none, one - none, two - one);
     }
 }

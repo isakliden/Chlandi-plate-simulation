@@ -21,6 +21,9 @@ fn yes() -> bool {
     true
 }
 
+/// Stands for one picture across all monitors.
+pub const ALL_SCREENS: &str = "All screens";
+
 /// Everything remembered between runs that is not part of a look.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,13 +34,15 @@ pub struct Settings {
     pub shuffle: bool,
     pub shuffle_minutes: f32,
     pub panel_open: bool,
-    /// Which monitor the wallpaper goes on, by name.
+    /// Which monitor the wallpaper goes on, by name, or [`ALL_SCREENS`].
     pub wallpaper_monitor: Option<String>,
     pub wallpaper: bool,
     pub window_size: [u32; 2],
     pub window_at: Option<[i32; 2]>,
     pub maximized: bool,
     pub fullscreen: bool,
+    /// Full screen covers every monitor instead of one.
+    pub fullscreen_all: bool,
     /// The look as it was when the app closed, and the preset it came from.
     pub look: Look,
     pub preset: String,
@@ -58,6 +63,7 @@ impl Default for Settings {
             window_at: None,
             maximized: false,
             fullscreen: false,
+            fullscreen_all: false,
             look: Look::default(),
             preset: "NLG 1M".into(),
         }

@@ -6,7 +6,7 @@ use super::widgets::{card, elided, heading, segments, strip, toggle, IconButton,
 use super::tabs;
 use crate::audio::analysis::BARS;
 use crate::audio::capture::{Lists, State, Status};
-use crate::presets::store::{Preset, Settings};
+use crate::presets::store::{Preset, Settings, ALL_SCREENS};
 use crate::sim::look::{Look, Pattern};
 use egui::{pos2, vec2, Align2, Area, Color32, CursorIcon, Id, Margin, Order, Rect, Sense, Ui, WidgetInfo, Role};
 use std::time::Instant;
@@ -24,6 +24,8 @@ pub enum Action {
     ShuffleTick(usize, bool),
     RestoreBuiltIn,
     Fullscreen,
+    /// Full screen on one monitor, or across all of them.
+    FullscreenOn { all: bool },
     Wallpaper,
     WallpaperOn(String),
     Record,
@@ -42,6 +44,7 @@ pub enum Popup {
     Save,
     Shuffle,
     Wallpaper,
+    Fullscreen,
 }
 
 /// What the controls show and may change this frame.
@@ -59,6 +62,8 @@ pub struct View<'a> {
     pub fullscreen: bool,
     pub wallpaper: bool,
     pub monitors: &'a [String],
+    /// Where to put the controls when the window covers several monitors.
+    pub screen: Option<Rect>,
     /// Seconds recorded so far.
     pub recording: Option<f32>,
     pub fps: f32,
@@ -163,7 +168,7 @@ impl UiState {
             return actions;
         }
         let alpha = self.shown * self.shown * (3.0 - 2.0 * self.shown);
-        let screen = ctx.content_rect();
+        let screen = view.screen.unwrap_or(ctx.content_rect());
         self.bar(&ctx, screen, alpha, view, &mut actions, accent);
         if view.settings.panel_open {
             self.panel(&ctx, screen, alpha, view, &mut actions, accent);
@@ -235,7 +240,9 @@ impl UiState {
                         } else {
                             (icon::FULLSCREEN, "Full screen (F11)")
                         };
-                        if (IconButton { icon, name, lit: None }).ui(ui).clicked() {
+                        if view.monitors.len() > 1 && !view.fullscreen {
+                            self.opener(ui, Popup::Fullscreen, icon, name, None);
+                        } else if (IconButton { icon, name, lit: None }).ui(ui).clicked() {
                             actions.push(Action::Fullscreen);
                         }
                         let lit = view.settings.panel_open.then_some(TEXT);
@@ -319,6 +326,7 @@ impl UiState {
                     Popup::Save => self.save_box(ui, view, actions, accent),
                     Popup::Shuffle => shuffle_box(ui, view, actions, accent),
                     Popup::Wallpaper => self.wallpaper_box(ui, view, actions, accent),
+                    Popup::Fullscreen => self.fullscreen_box(ui, view, actions, accent),
                 });
             });
         let rect = inner.response.rect;
@@ -403,7 +411,8 @@ impl UiState {
     fn wallpaper_box(&mut self, ui: &mut Ui, view: &View, actions: &mut Vec<Action>, accent: Color32) {
         ui.set_width(280.0);
         heading(ui, "Show behind the desktop icons on");
-        for name in view.monitors {
+        let all = ALL_SCREENS.to_owned();
+        for name in view.monitors.iter().chain(std::iter::once(&all)) {
             let chosen = view.wallpaper && view.settings.wallpaper_monitor.as_ref() == Some(name);
             if (super::widgets::Row { icon: icon::WALLPAPER, name, chosen, level: None }).ui(ui, accent).clicked() {
                 actions.push(if chosen { Action::Wallpaper } else { Action::WallpaperOn(name.clone()) });
@@ -413,6 +422,18 @@ impl UiState {
         if view.wallpaper && ui.button("Turn off").clicked() {
             actions.push(Action::Wallpaper);
             self.popup = None;
+        }
+    }
+
+    fn fullscreen_box(&mut self, ui: &mut Ui, view: &View, actions: &mut Vec<Action>, accent: Color32) {
+        ui.set_width(280.0);
+        heading(ui, "Full screen on (F11 repeats your choice)");
+        for (name, all) in [("This screen", false), (ALL_SCREENS, true)] {
+            let chosen = view.settings.fullscreen_all == all;
+            if (super::widgets::Row { icon: icon::FULLSCREEN, name, chosen, level: None }).ui(ui, accent).clicked() {
+                actions.push(Action::FullscreenOn { all });
+                self.popup = None;
+            }
         }
     }
 
@@ -435,7 +456,7 @@ impl UiState {
             }
             None => return,
         };
-        let screen = ctx.content_rect();
+        let screen = view.screen.unwrap_or(ctx.content_rect());
         Area::new(Id::unique("message"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_TOP)
@@ -524,4 +545,80 @@ fn thumbnail(ctx: &egui::Context, pattern: Pattern) -> egui::TextureHandle {
         .collect();
     let image = egui::ColorImage::new([W, H], pixels);
     ctx.load_texture(pattern.name(), image, egui::TextureOptions::LINEAR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::capture::{State, Status};
+
+    /// Draws a few frames, clicking each spot in turn, and returns what the
+    /// controls asked for.
+    fn click(monitors: &[&str], spots: &[(f32, f32)]) -> Vec<Action> {
+        let ctx = egui::Context::default();
+        let mut state = UiState::new(&ctx);
+        let mut settings = Settings { panel_open: false, ..Settings::default() };
+        let mut look = settings.look.clone();
+        let monitors: Vec<String> = monitors.iter().map(|m| m.to_string()).collect();
+        let (lists, status) = (Default::default(), Status { state: State::Silent, what: String::new() });
+        let mut out = Vec::new();
+        let mut frame = 0;
+        let mut draw = |events: Vec<egui::Event>| {
+            frame += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 840.0))),
+                time: Some(frame as f64 / 60.0),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let mut view = View {
+                    look: &mut look,
+                    settings: &mut settings,
+                    presets: &[],
+                    current: None,
+                    modified: false,
+                    lists: &lists,
+                    status: &status,
+                    bars: &[0.0; 64],
+                    note_hz: 50.0,
+                    presence: 1.0,
+                    fullscreen: false,
+                    wallpaper: false,
+                    monitors: &monitors,
+                    screen: None,
+                    recording: None,
+                    fps: 60.0,
+                    gpu_ms: 1.0,
+                    grains: 1,
+                };
+                out.extend(state.draw(ui, &mut view, 1.0 / 60.0));
+            });
+        };
+        for &(x, y) in spots {
+            let pos = pos2(x, y);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            draw(vec![button(true)]);
+            draw(vec![button(false)]);
+            draw(vec![]);
+        }
+        out
+    }
+
+    const FULLSCREEN: (f32, f32) = (944.0, 795.0);
+    const WALLPAPER: (f32, f32) = (906.0, 795.0);
+    /// The last row of an open menu.
+    const LAST: (f32, f32) = (750.0, 730.0);
+
+    #[test]
+    fn menus_offer_all_screens() {
+        let two = ["Left", "Right"];
+        assert!(matches!(click(&two, &[FULLSCREEN, LAST])[..], [Action::FullscreenOn { all: true }]));
+        assert!(matches!(&click(&two, &[WALLPAPER, LAST])[..], [Action::WallpaperOn(name)] if name == ALL_SCREENS));
+        // With one monitor there is nothing to choose.
+        assert!(matches!(click(&["Only"], &[FULLSCREEN])[..], [Action::Fullscreen]));
+        assert!(matches!(click(&["Only"], &[WALLPAPER])[..], [Action::Wallpaper]));
+    }
 }

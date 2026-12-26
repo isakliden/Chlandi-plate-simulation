@@ -29,7 +29,8 @@ Double-click a slider to reset it.
 - **Source.** *Auto* follows whichever output has sound. You can also pick one app, one output or a microphone. Some virtual outputs hide their sound from other programs; Auto notices and moves on.
 - **Volume does not matter.** Levels are automatic. *Sensitivity* is only taste.
 - **Bluetooth headphones** play late. Raise *Sync delay* until kicks and picture meet, usually 100 to 250 ms.
-- **Wallpaper.** Close the window and only the wallpaper stays, with an icon next to the clock. It pauses while another window covers it.
+- **Several monitors.** Wallpaper and full screen both offer *All screens*: one picture across the whole desktop. `F11` repeats the last choice. In full screen the controls follow the mouse from monitor to monitor.
+- **Wallpaper.** Close the window and only the wallpaper stays, with an icon next to the clock. It pauses while another window covers it; across all screens, once every monitor is covered.
 - **Recording** goes to `Videos\Chladni` as MP4 with sound, without the controls in the picture. 1440p takes roughly 350 MB a minute, because fine grain compresses badly.
 - **Settings and presets** are in `%APPDATA%\Chladni`. On the first start, presets of the old ChladniVisualizer are read once and translated; its own files are never changed.
 
@@ -58,6 +59,7 @@ cargo test
 | `look`, `patterns` | Pictures of a generated track |
 | `ui` | Pictures of every settings page |
 | `checks` | How much the sand moves at different volumes and frame rates, with hi-hats only, kicks only and silence |
+| `cost` | What each part of a frame takes |
 | `speed` | Graphics card time at 1, 2 and 4 million grains |
 
 More switches: `--play-test <seconds> <volume> [output]` plays the generated track, `--listen <seconds> [app.exe]` prints what is heard, `--probe` lists every source, `--data-dir <folder>` uses separate settings, `--stats` prints measurements while running, `--never-pause` keeps a covered wallpaper going.

@@ -191,7 +191,9 @@ impl Scene {
     }
 
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
-        let size = size.map(|v| v.clamp(16, 8192));
+        // Shrinks both sides alike, so a very wide desktop keeps its shape.
+        let shrink = (8192.0 / size[0].max(size[1]).max(1) as f32).min(1.0);
+        let size = size.map(|v| ((v as f32 * shrink) as u32).clamp(16, 8192));
         if self.sized.as_ref().is_some_and(|s| s.size == size) {
             return;
         }
@@ -221,7 +223,7 @@ impl Scene {
         let sampler = |at| bind(at, wgpu::BindingResource::Sampler(&self.sampler));
 
         let aspect = size[0] as f32 / size[1] as f32;
-        let field_size = [((FIELD_HEIGHT as f32 * aspect) as u32).clamp(64, 2048), FIELD_HEIGHT];
+        let field_size = [((FIELD_HEIGHT as f32 * aspect) as u32).clamp(64, 4096), FIELD_HEIGHT];
         let field = texture("field", field_size);
         let light = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light"),
