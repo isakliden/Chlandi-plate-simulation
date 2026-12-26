@@ -1,0 +1,63 @@
+# Chladni
+
+Sand on a vibrating plate, driven by the bass of whatever is playing. A native Windows app written in Rust; everything is computed on the graphics card.
+
+## Start
+
+```powershell
+cargo build --release
+```
+
+Then run `target\release\chladni.exe`. It is a single file and can be copied anywhere. Play music and it moves; nothing has to be set up.
+
+Move the mouse to bring up the controls. They fade out again after about two seconds.
+
+| Key | Does |
+|---|---|
+| `F11` or double-click | Full screen |
+| `Left` / `Right` | Previous / next preset |
+| `S` | Auto-shuffle on or off |
+| `R` | Start or stop recording |
+| `W` | Desktop wallpaper on or off |
+| `Tab` | Settings panel |
+| `Esc` | Close a menu, then leave full screen |
+
+Double-click a slider to reset it.
+
+## Good to know
+
+- **Source.** *Auto* follows whichever output has sound. You can also pick one app, one output or a microphone. Some virtual outputs hide their sound from other programs; Auto notices and moves on.
+- **Volume does not matter.** Levels are automatic. *Sensitivity* is only taste.
+- **Bluetooth headphones** play late. Raise *Sync delay* until kicks and picture meet, usually 100 to 250 ms.
+- **Wallpaper.** Close the window and only the wallpaper stays, with an icon next to the clock. It pauses while another window covers it.
+- **Recording** goes to `Videos\Chladni` as MP4 with sound, without the controls in the picture. 1440p takes roughly 350 MB a minute, because fine grain compresses badly.
+- **Settings and presets** are in `%APPDATA%\Chladni`. On the first start, presets of the old ChladniVisualizer are read once and translated; its own files are never changed.
+
+## How it works
+
+```
+sound ──> analysis ──> motion ──> field ──> grains ──> trails ──> glow ──> window, wallpaper, video
+```
+
+- `src/audio/capture.rs` finds and records the sound. `analysis.rs` splits it into kicks, bass, mids and highs, and finds the bass note. It runs on its own thread, independent of frame rate.
+- `src/sim/motion.rs` turns that and the settings (`look.rs`) into the numbers for one frame. The sand always moves in steps of 1/120 s, so it looks the same on any monitor.
+- `src/render/scene.rs` runs the shaders. The plate's vibration is drawn once per frame into a texture and every grain reads it, which is why millions of grains are cheap.
+- `src/ui` is the overlay, `src/presets` saved looks and the import, `src/shuffle.rs`, `src/wallpaper.rs`, `src/tray.rs` and `src/record.rs` what their names say.
+- `src/app.rs` ties it together.
+
+## Testing
+
+```powershell
+cargo test
+```
+
+`chladni.exe --test <what>` works without a window and writes to `test-output`:
+
+| What | Does |
+|---|---|
+| `look`, `patterns` | Pictures of a generated track |
+| `ui` | Pictures of every settings page |
+| `checks` | How much the sand moves at different volumes and frame rates, with hi-hats only, kicks only and silence |
+| `speed` | Graphics card time at 1, 2 and 4 million grains |
+
+More switches: `--play-test <seconds> <volume> [output]` plays the generated track, `--listen <seconds> [app.exe]` prints what is heard, `--probe` lists every source, `--data-dir <folder>` uses separate settings, `--stats` prints measurements while running, `--never-pause` keeps a covered wallpaper going.
