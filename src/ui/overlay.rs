@@ -29,6 +29,7 @@ pub enum Action {
     Wallpaper,
     WallpaperOn(String),
     Record,
+    Performance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +194,9 @@ impl UiState {
                         if (IconButton { icon: icon::PREVIOUS, name: "Previous preset (Left arrow)", lit: None }).ui(ui).clicked() {
                             actions.push(Action::Previous);
                         }
-                        self.preset_name(ui, view, accent);
+                        // Small windows still have to fit every button.
+                        let width = (screen.width() - 460.0).clamp(80.0, 170.0);
+                        self.preset_name(ui, width, view, accent);
                         if (IconButton { icon: icon::NEXT, name: "Next preset (Right arrow)", lit: None }).ui(ui).clicked() {
                             actions.push(Action::Next);
                         }
@@ -245,6 +248,14 @@ impl UiState {
                         } else if (IconButton { icon, name, lit: None }).ui(ui).clicked() {
                             actions.push(Action::Fullscreen);
                         }
+                        let (name, lit) = if view.settings.performance {
+                            ("Performance mode is on (P)", Some(accent))
+                        } else {
+                            ("Performance mode (P): much less work for the graphics card", None)
+                        };
+                        if (IconButton { icon: icon::BOLT, name, lit }).ui(ui).clicked() {
+                            actions.push(Action::Performance);
+                        }
                         let lit = view.settings.panel_open.then_some(TEXT);
                         if (IconButton { icon: icon::SETTINGS, name: "Settings (Tab)", lit }).ui(ui).clicked() {
                             view.settings.panel_open = !view.settings.panel_open;
@@ -261,8 +272,8 @@ impl UiState {
         }
     }
 
-    fn preset_name(&mut self, ui: &mut Ui, view: &View, accent: Color32) {
-        let (rect, response) = ui.allocate_exact_size(vec2(170.0, 36.0), Sense::click());
+    fn preset_name(&mut self, ui: &mut Ui, width: f32, view: &View, accent: Color32) {
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
         let name = view.current.map_or("Unsaved look", |i| view.presets[i].name.as_str());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
         if response.hovered() || self.popup == Some(Popup::Presets) {
@@ -607,10 +618,16 @@ mod tests {
         out
     }
 
-    const FULLSCREEN: (f32, f32) = (944.0, 795.0);
-    const WALLPAPER: (f32, f32) = (906.0, 795.0);
+    const PERFORMANCE: (f32, f32) = (963.0, 795.0);
+    const FULLSCREEN: (f32, f32) = (925.0, 795.0);
+    const WALLPAPER: (f32, f32) = (887.0, 795.0);
     /// The last row of an open menu.
     const LAST: (f32, f32) = (750.0, 730.0);
+
+    #[test]
+    fn performance_button() {
+        assert!(matches!(click(&["Only"], &[PERFORMANCE])[..], [Action::Performance]));
+    }
 
     #[test]
     fn menus_offer_all_screens() {

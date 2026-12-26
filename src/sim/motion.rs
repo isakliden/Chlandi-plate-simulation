@@ -6,7 +6,8 @@ use bytemuck::{Pod, Zeroable};
 
 /// The sand always moves in steps of this length, whatever the monitor does.
 pub const STEP: f32 = 1.0 / 120.0;
-const MAX_STEPS: u32 = 5;
+/// Enough for the fastest flow at just under 30 frames a second.
+const MAX_STEPS: u32 = 11;
 
 /// Mirrors `struct Frame` in `common.wgsl`.
 #[repr(C)]
@@ -242,6 +243,14 @@ mod tests {
     fn kicks_have_the_same_strength_at_any_frame_rate() {
         let (a, b) = (total_kick(60.0), total_kick(144.0));
         assert!((a / b - 1.0).abs() < 0.02, "{a} at 60 fps, {b} at 144 fps");
+    }
+
+    #[test]
+    fn fast_sand_keeps_its_speed_at_few_frames() {
+        let look = Look { flow: 2.5, ..Look::default() };
+        let mut m = Motion::default();
+        let steps: u32 = (0..29 * 4).map(|_| m.advance(1.0 / 29.0, &Features::default(), &look, [100, 100], 1).steps).sum();
+        assert!((steps as i32 - 1200).abs() <= 3, "{steps}");
     }
 
     #[test]

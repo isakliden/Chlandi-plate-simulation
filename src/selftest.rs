@@ -17,6 +17,7 @@ pub struct Shot<'a> {
     /// Times at which to save a picture.
     pub save_at: &'a [f64],
     pub prefix: String,
+    pub performance: bool,
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +35,7 @@ pub fn run(gpu: &Gpu, shot: &Shot, folder: &Path) -> Outcome {
     Analyzer::new().feed(&track, track.len() as f64 / RATE as f64, |f| features.push(f));
 
     let mut scene = Scene::new(gpu);
+    scene.performance = shot.performance;
     scene.resize(gpu, shot.size);
     let mut motion = Motion::default();
     let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -121,6 +123,7 @@ pub fn main(what: &str, folder: &Path) -> Result<(), String> {
         parts: &Part::ALL,
         save_at: &[],
         prefix: prefix.to_owned(),
+        performance: false,
     };
     match what {
         "look" => {
@@ -136,6 +139,16 @@ pub fn main(what: &str, folder: &Path) -> Result<(), String> {
         }
         "ui" => ui_pictures(&gpu, folder),
         "cost" => costs(&gpu),
+        "modes" => {
+            for (grain_size, performance) in [(0.8, false), (0.8, true), (2.5, false), (2.5, true)] {
+                let look = Look { grain_size, ..look.clone() };
+                let name = format!("grain{grain_size}_{}", if performance { "on" } else { "off" });
+                // As the app shows it: every monitor refresh, or every second one.
+                let fps = if performance { 72.0 } else { 144.0 };
+                run(&gpu, &Shot { look, size: [2560, 1440], fps, performance, seconds: 5.5, save_at: &[2.95, 4.6, 5.4], ..base(&name) }, folder);
+            }
+        }
+        "performance" => compare_modes(&gpu),
         "speed" => {
             for grains in [1_000_000, 2_000_000, 4_000_000] {
                 let shot = Shot { look: Look { grains, ..look.clone() }, size: [2560, 1440], seconds: 1.5, ..base("speed") };
@@ -283,10 +296,55 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
     }
 }
 
+/// Card time with performance mode off and on. The two take turns every few
+/// frames, so a card that changes its clock speed treats both the same.
+fn compare_modes(gpu: &Gpu) {
+    let sound = Features { bass: 0.7, bass_hz: 55.0, mid_hz: 500.0, presence: 1.0, ..Default::default() };
+    let size_of = |grain_size| Look { grain_size, ..Look::default() };
+    let cases = [
+        ("1M grains, 1440p", Look::default(), [2560u32, 1440]),
+        ("4M grains, 1440p", Look { grains: 4_000_000, ..Look::default() }, [2560, 1440]),
+        ("1M grains, 1080p", Look::default(), [1920, 1080]),
+        ("1M grains, 4480x1440", Look::default(), [4480, 1440]),
+        ("1M big grains, 1440p", size_of(2.0), [2560, 1440]),
+    ];
+    println!("{:<22} {:>17}  {:>17}", "milliseconds", "sand off -> on", "light off -> on");
+    for (name, look, size) in cases {
+        let mut scene = Scene::new(gpu);
+        scene.resize(gpu, size);
+        let mut motion = Motion::default();
+        let mut found: [Vec<(f32, f32)>; 2] = Default::default();
+        for i in 0..320 {
+            scene.performance = i / 8 % 2 == 1;
+            let plan = motion.advance(1.0 / 60.0, &sound, &look, size, look.grains);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let slot = scene.simulate(gpu, &mut encoder, &plan);
+            gpu.queue.submit([encoder.finish()]);
+            if let (Some(t), Some(slot)) = (&scene.timer, slot) {
+                t.collect(slot);
+            }
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            if let (true, Some(t)) = (i >= 64, &scene.timer) {
+                let sand = t.sand_milliseconds();
+                found[scene.performance as usize].push((sand, t.milliseconds() - sand));
+            }
+        }
+        // The lower quarter: other programs can only make it look slower.
+        let usual = |mode: usize, part: fn(&(f32, f32)) -> f32| {
+            let mut all: Vec<f32> = found[mode].iter().map(part).collect();
+            all.sort_by(f32::total_cmp);
+            all[all.len() / 4]
+        };
+        println!("{name:<22} {:>7.2} -> {:>5.2}   {:>7.2} -> {:>5.2}", usual(0, |p| p.0), usual(1, |p| p.0), usual(0, |p| p.1), usual(1, |p| p.1));
+    }
+}
+
 /// Finds what each part of a frame costs by leaving parts out.
 fn costs(gpu: &Gpu) {
-    for (grains, full) in [(1_000_000u32, [2560u32, 1440]), (4_000_000, [2560, 1440]), (1_000_000, [4480, 1440]), (1_000_000, [2240, 720])] {
+    let cases = [(1_000_000u32, [2560u32, 1440]), (4_000_000, [2560, 1440]), (1_000_000, [4480, 1440]), (1_000_000, [2240, 720])];
+    for ((grains, full), performance) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         let mut scene = Scene::new(gpu);
+        scene.performance = performance;
         let mut motion = Motion::default();
         let look = Look { grains, ..Look::default() };
         let sound = Features { bass: 0.7, bass_hz: 55.0, mid_hz: 500.0, presence: 1.0, ..Default::default() };
@@ -317,7 +375,8 @@ fn costs(gpu: &Gpu) {
         let none = time(&mut scene, full, grains, 0);
         let empty = time(&mut scene, full, 1, 0);
         let plate = time(&mut scene, [64, 36], 1, 0);
-        println!("{grains} grains at {}x{}, 60 fps: {two:.2} ms in total", full[0], full[1]);
+        let mode = if performance { ", performance mode" } else { "" };
+        println!("{grains} grains at {}x{}, 60 fps{mode}: {two:.2} ms in total", full[0], full[1]);
         println!("  plate pattern           {plate:.2}");
         println!("  trails and glow         {:.2}", empty - plate);
         println!("  drawing the grains      {:.2}", none - empty);

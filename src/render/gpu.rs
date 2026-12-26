@@ -9,6 +9,7 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub can_time: bool,
+    pub small_colors: bool,
     /// Set when the driver was reset or updated and everything must be rebuilt.
     pub lost: Arc<AtomicBool>,
 }
@@ -40,10 +41,17 @@ impl Gpu {
         let (instance, adapter) = found?;
 
         let can_time = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // Colours in half the memory, for the glow in performance mode.
+        let extra = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let small = adapter.get_texture_format_features(wgpu::TextureFormat::Rg11b10Ufloat);
+        let small_colors = adapter.features().contains(extra) && small.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING);
+        let mut features = wgpu::Features::empty();
+        features.set(wgpu::Features::TIMESTAMP_QUERY, can_time);
+        features.set(extra, small_colors);
         let available = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("chladni"),
-            required_features: if can_time { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+            required_features: features,
             required_limits: wgpu::Limits {
                 max_texture_dimension_2d: available.max_texture_dimension_2d,
                 max_buffer_size: available.max_buffer_size,
@@ -62,7 +70,7 @@ impl Gpu {
                 flag.store(true, Ordering::Relaxed);
             }
         });
-        Ok(Self { instance, adapter, device, queue, can_time, lost })
+        Ok(Self { instance, adapter, device, queue, can_time, small_colors, lost })
     }
 }
 

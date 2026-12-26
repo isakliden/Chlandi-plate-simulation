@@ -31,6 +31,8 @@ pub struct Settings {
     pub source: Source,
     pub sync_ms: f32,
     pub auto_grains: bool,
+    /// Fewer pictures per second and cheaper drawing.
+    pub performance: bool,
     pub shuffle: bool,
     pub shuffle_minutes: f32,
     pub panel_open: bool,
@@ -54,6 +56,7 @@ impl Default for Settings {
             source: Source::Auto,
             sync_ms: 0.0,
             auto_grains: true,
+            performance: false,
             shuffle: false,
             shuffle_minutes: 3.0,
             panel_open: true,

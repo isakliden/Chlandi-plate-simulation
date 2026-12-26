@@ -87,6 +87,23 @@ fn move_grains(@builtin(global_invocation_id) id: vec3u) {
 
 const UNIT = 512.0;
 
+// Performance mode packs a pixel into one number: light in the upper 14 bits,
+// light times heat (0 to 15) in the lower 18, so the lower part cannot spill
+// over before the upper one is full. Must match trails.wgsl.
+override PACKED: bool = false;
+const PACKED_UNIT = 16.0;
+// About 900 grains. Settled sand can pile up higher on a single pixel.
+const PACKED_FULL = 0xe0000000u;
+
+fn add_packed(px: vec2i, v: u32, heat: f32) {
+    let size = vec2i(f.size);
+    if (v == 0u || px.x < 0 || px.y < 0 || px.x >= size.x || px.y >= size.y) { return; }
+    let at = u32(px.y * size.x + px.x);
+    let both = (v << 18u) + u32(f32(v) * heat * 15.0 + 0.5);
+    // A full pixel is far past white, so what is taken back is never missed.
+    if (atomicAdd(&light[at], both) > PACKED_FULL) { atomicSub(&light[at], both); }
+}
+
 fn add_light(px: vec2i, amount: f32, heat: f32) {
     let size = vec2i(f.size);
     if (px.x < 0 || px.y < 0 || px.x >= size.x || px.y >= size.y) { return; }
@@ -106,14 +123,24 @@ fn draw_grains(@builtin(global_invocation_id) id: vec3u) {
     // Spread grains along their path of this whole frame: motion blur for
     // free, and without it fast sheets of sand break up into stripes.
     var rng = scramble(id.x * 31u ^ f.seed);
-    let when = f.ahead - random2(&rng).x * f.high.w;
-    let p = g.pos + g.vel * when;
+    let chance = random2(&rng).x;
 
     let speed = length(g.vel);
     let shake = abs(plate_at(g.pos).x);
     let heat = 1.0 - exp(-(speed * 1.7 + shake * 0.35) * (0.25 + f.color_shift * 1.5));
 
-    let at = ((p / vec2f(f.aspect, 1.0)) * 0.5 + 0.5) * f.size - 0.5;
+    let to_pixels = 0.5 * f.size / vec2f(f.aspect, 1.0);
+    if (f.grain_size <= 1.05 && PACKED) {
+        // Two dots, one in each half of the path, instead of one dot shared
+        // between four pixels. That also keeps the streaks at half the frames.
+        let early = g.pos + g.vel * (f.ahead - (0.5 + 0.5 * chance) * f.high.w);
+        let late = g.pos + g.vel * (f.ahead - 0.5 * chance * f.high.w);
+        add_packed(vec2i(floor(early * to_pixels + 0.5 * f.size)), 8u, heat);
+        add_packed(vec2i(floor(late * to_pixels + 0.5 * f.size)), 8u, heat);
+        return;
+    }
+    let p = g.pos + g.vel * (f.ahead - chance * f.high.w);
+    let at = p * to_pixels + 0.5 * f.size - 0.5;
     let base = floor(at);
     let part = at - base;
     let cell = vec2i(base);
@@ -133,7 +160,13 @@ fn draw_grains(@builtin(global_invocation_id) id: vec3u) {
     for (var y = -reach; y <= reach + 1; y++) {
         for (var x = -reach; x <= reach + 1; x++) {
             let d = vec2f(f32(x), f32(y)) - part;
-            add_light(cell + vec2i(x, y), exp(-dot(d, d) * scale) * gain * (1.0 + 0.25 * radius), heat);
+            let amount = exp(-dot(d, d) * scale) * gain * (1.0 + 0.25 * radius);
+            if (PACKED) {
+                // Rounded up or down by chance, which skips most faint pixels.
+                add_packed(cell + vec2i(x, y), u32(amount * PACKED_UNIT + random2(&rng).x), heat);
+            } else {
+                add_light(cell + vec2i(x, y), amount, heat);
+            }
         }
     }
 }

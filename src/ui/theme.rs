@@ -36,6 +36,7 @@ pub mod icon {
     pub const SPEAKER: &str = "\u{E767}";
     pub const APP: &str = "\u{ECAA}";
     pub const MICROPHONE: &str = "\u{E720}";
+    pub const BOLT: &str = "\u{E945}";
     pub const UNDO: &str = "\u{E7A7}";
 }
 

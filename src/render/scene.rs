@@ -21,17 +21,25 @@ pub struct Scene {
     bessel: wgpu::TextureView,
     draw_field: wgpu::ComputePipeline,
     move_grains: wgpu::ComputePipeline,
-    draw_grains: wgpu::ComputePipeline,
-    blend_trails: wgpu::ComputePipeline,
-    pick_bright: wgpu::ComputePipeline,
-    shrink: wgpu::ComputePipeline,
-    grow: wgpu::ComputePipeline,
+    /// Two versions each: the full one and the one for performance mode.
+    draw_grains: [wgpu::ComputePipeline; 2],
+    blend_trails: [wgpu::ComputePipeline; 2],
+    glow_steps: [GlowSteps; 2],
     final_shader: wgpu::ShaderModule,
     final_layout: wgpu::BindGroupLayout,
     finals: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     fits: Vec<wgpu::Buffer>,
     sized: Option<Sized>,
+    /// Performance mode: cheaper drawing for nearly the same picture.
+    pub performance: bool,
     pub timer: Option<GpuTimer>,
+}
+
+struct GlowSteps {
+    format: wgpu::TextureFormat,
+    pick_bright: wgpu::ComputePipeline,
+    shrink: wgpu::ComputePipeline,
+    grow: wgpu::ComputePipeline,
 }
 
 /// Everything that has to be rebuilt when the picture size changes.
@@ -40,15 +48,23 @@ struct Sized {
     field_size: [u32; 2],
     field_group: wgpu::BindGroup,
     move_group: wgpu::BindGroup,
-    draw_group: wgpu::BindGroup,
-    trail_groups: [wgpu::BindGroup; 2],
+    draw_groups: [wgpu::BindGroup; 2],
+    /// By version, then by which trail texture is the older one.
+    trail_groups: [[wgpu::BindGroup; 2]; 2],
     trails: [wgpu::TextureView; 2],
     /// Which trail texture holds the newest picture.
     newest: usize,
+    glow_sizes: Vec<[u32; 2]>,
+    glows: [Glow; 2],
+    /// The version of the glow that belongs to the newest picture.
+    glow_shown: usize,
+}
+
+struct Glow {
+    /// By which trail texture is blurred.
     shrink_groups: [Vec<wgpu::BindGroup>; 2],
     grow_groups: Vec<wgpu::BindGroup>,
-    glow_sizes: Vec<[u32; 2]>,
-    glow: wgpu::TextureView,
+    result: wgpu::TextureView,
 }
 
 /// One place the finished picture goes: a window, a wallpaper, a file.
@@ -83,33 +99,48 @@ impl Scene {
         let field = module("field", include_str!("shaders/field.wgsl"), true);
         let grains_shader = module("grains", include_str!("shaders/grains.wgsl"), true);
         let trails = module("trails", include_str!("shaders/trails.wgsl"), true);
+        let small = if gpu.small_colors { wgpu::TextureFormat::Rg11b10Ufloat } else { HDR };
         let glow = module("glow", include_str!("shaders/glow.wgsl"), false);
+        let small_glow = if gpu.small_colors {
+            module("small glow", &include_str!("shaders/glow.wgsl").replace("rgba16float", "rg11b10ufloat"), false)
+        } else {
+            glow.clone()
+        };
         let final_shader = module("final", include_str!("shaders/final.wgsl"), true);
 
-        let compute = |module: &wgpu::ShaderModule, entry: &str| {
+        let compute = |module: &wgpu::ShaderModule, entry: &str, packed: bool| {
+            let constants = [("PACKED", 1.0)];
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
                 module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: if packed { &constants } else { &[] },
+                    ..Default::default()
+                },
                 cache: None,
             })
         };
 
         // Compiling is slow, so all of them at once.
-        let [draw_field, move_grains, draw_grains, blend_trails, pick_bright, shrink, grow] = std::thread::scope(|s| {
+        let [draw_field, move_grains, draw_full, draw_packed, blend_full, blend_packed, pick_bright, shrink, grow, small_pick, small_shrink, small_grow] = std::thread::scope(|s| {
             let steps = [
-                (&field, "draw_field"),
-                (&grains_shader, "move_grains"),
-                (&grains_shader, "draw_grains"),
-                (&trails, "blend_trails"),
-                (&glow, "pick_bright"),
-                (&glow, "shrink"),
-                (&glow, "grow"),
+                (&field, "draw_field", false),
+                (&grains_shader, "move_grains", false),
+                (&grains_shader, "draw_grains", false),
+                (&grains_shader, "draw_grains", true),
+                (&trails, "blend_trails", false),
+                (&trails, "blend_trails", true),
+                (&glow, "pick_bright", false),
+                (&glow, "shrink", false),
+                (&glow, "grow", false),
+                (&small_glow, "pick_bright", false),
+                (&small_glow, "shrink", false),
+                (&small_glow, "grow", false),
             ];
             let compute = &compute;
-            steps.map(|(module, entry)| s.spawn(move || compute(module, entry))).map(|t| t.join().expect("shader compiler"))
+            steps.map(|(module, entry, packed)| s.spawn(move || compute(module, entry, packed))).map(|t| t.join().expect("shader compiler"))
         });
 
         let uniform = |binding| wgpu::BindGroupLayoutEntry {
@@ -172,16 +203,18 @@ impl Scene {
             bessel: bessel_table(gpu),
             draw_field,
             move_grains,
-            draw_grains,
-            blend_trails,
-            pick_bright,
-            shrink,
-            grow,
+            draw_grains: [draw_full, draw_packed],
+            blend_trails: [blend_full, blend_packed],
+            glow_steps: [
+                GlowSteps { format: HDR, pick_bright, shrink, grow },
+                GlowSteps { format: small, pick_bright: small_pick, shrink: small_shrink, grow: small_grow },
+            ],
             final_shader,
             final_layout,
             finals: HashMap::new(),
             fits: Vec::new(),
             sized: None,
+            performance: false,
             timer: GpuTimer::new(gpu),
         }
     }
@@ -198,7 +231,7 @@ impl Scene {
             return;
         }
         let device = &gpu.device;
-        let texture = |label: &str, [w, h]: [u32; 2]| {
+        let texture = |label: &str, [w, h]: [u32; 2], format: wgpu::TextureFormat| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -206,7 +239,7 @@ impl Scene {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: HDR,
+                    format,
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
@@ -224,36 +257,39 @@ impl Scene {
 
         let aspect = size[0] as f32 / size[1] as f32;
         let field_size = [((FIELD_HEIGHT as f32 * aspect) as u32).clamp(64, 4096), FIELD_HEIGHT];
-        let field = texture("field", field_size);
+        let field = texture("field", field_size, HDR);
         let light = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light"),
             size: size[0] as u64 * size[1] as u64 * 8,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let trails = [texture("trails a", size), texture("trails b", size)];
+        let trails = [texture("trails a", size, HDR), texture("trails b", size, HDR)];
 
         let glow_sizes: Vec<[u32; 2]> = (1..=GLOW_LEVELS).map(|i| size.map(|v| (v >> i).max(1))).collect();
-        let down: Vec<_> = glow_sizes.iter().map(|&s| texture("glow down", s)).collect();
-        let up: Vec<_> = glow_sizes[..GLOW_LEVELS - 1].iter().map(|&s| texture("glow up", s)).collect();
-        let shrink_from = |first: &wgpu::TextureView| -> Vec<_> {
-            (0..GLOW_LEVELS)
+        let glows = self.glow_steps.each_ref().map(|steps| {
+            let down: Vec<_> = glow_sizes.iter().map(|&s| texture("glow down", s, steps.format)).collect();
+            let up: Vec<_> = glow_sizes[..GLOW_LEVELS - 1].iter().map(|&s| texture("glow up", s, steps.format)).collect();
+            let shrink_from = |first: &wgpu::TextureView| -> Vec<_> {
+                (0..GLOW_LEVELS)
+                    .map(|i| {
+                        let (source, step) = if i == 0 { (first, &steps.pick_bright) } else { (&down[i - 1], &steps.shrink) };
+                        group("shrink", step, &[bind(0, tex(source)), sampler(1), bind(2, tex(&down[i]))])
+                    })
+                    .collect()
+            };
+            let grow_groups = (0..GLOW_LEVELS - 1)
                 .map(|i| {
-                    let (source, step) = if i == 0 { (first, &self.pick_bright) } else { (&down[i - 1], &self.shrink) };
-                    group("shrink", step, &[bind(0, tex(source)), sampler(1), bind(2, tex(&down[i]))])
+                    let source = if i == GLOW_LEVELS - 2 { &down[i + 1] } else { &up[i + 1] };
+                    group("grow", &steps.grow, &[bind(0, tex(source)), sampler(1), bind(2, tex(&up[i])), bind(3, tex(&down[i]))])
                 })
-                .collect()
-        };
-        let grow_groups = (0..GLOW_LEVELS - 1)
-            .map(|i| {
-                let source = if i == GLOW_LEVELS - 2 { &down[i + 1] } else { &up[i + 1] };
-                group("grow", &self.grow, &[bind(0, tex(source)), sampler(1), bind(2, tex(&up[i])), bind(3, tex(&down[i]))])
-            })
-            .collect();
-        let trail_group = |before: usize, after: usize| {
+                .collect();
+            Glow { shrink_groups: [shrink_from(&trails[0]), shrink_from(&trails[1])], grow_groups, result: up[0].clone() }
+        });
+        let trail_group = |version: usize, before: usize, after: usize| {
             group(
                 "trails",
-                &self.blend_trails,
+                &self.blend_trails[version],
                 &[frame(), bind(1, light.as_entire_binding()), bind(2, tex(&trails[before])), bind(3, tex(&trails[after]))],
             )
         };
@@ -267,23 +303,24 @@ impl Scene {
                 &self.move_grains,
                 &[frame(), bind(1, self.grains.as_entire_binding()), bind(2, tex(&field)), sampler(3)],
             ),
-            draw_group: group(
-                "draw",
-                &self.draw_grains,
-                &[
-                    frame(),
-                    bind(1, self.grains.as_entire_binding()),
-                    bind(2, tex(&field)),
-                    sampler(3),
-                    bind(4, light.as_entire_binding()),
-                ],
-            ),
-            trail_groups: [trail_group(0, 1), trail_group(1, 0)],
+            draw_groups: self.draw_grains.each_ref().map(|version| {
+                group(
+                    "draw",
+                    version,
+                    &[
+                        frame(),
+                        bind(1, self.grains.as_entire_binding()),
+                        bind(2, tex(&field)),
+                        sampler(3),
+                        bind(4, light.as_entire_binding()),
+                    ],
+                )
+            }),
+            trail_groups: [0, 1].map(|version| [trail_group(version, 0, 1), trail_group(version, 1, 0)]),
             newest: 0,
-            shrink_groups: [shrink_from(&trails[0]), shrink_from(&trails[1])],
-            grow_groups,
             glow_sizes,
-            glow: up[0].clone(),
+            glows,
+            glow_shown: 0,
             trails,
         });
     }
@@ -299,6 +336,8 @@ impl Scene {
         gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&plan.frame));
         let tiles = |[w, h]: [u32; 2]| (w.div_ceil(8), h.div_ceil(8));
         let batches = plan.frame.grains.min((self.grains.size() / GRAIN) as u32).div_ceil(256);
+        // Each version leaves the light buffer empty, so switching is free.
+        let version = self.performance as usize;
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -315,8 +354,8 @@ impl Scene {
             for _ in 0..plan.steps {
                 pass.dispatch_workgroups(batches, 1, 1);
             }
-            pass.set_pipeline(&self.draw_grains);
-            pass.set_bind_group(0, &s.draw_group, &[]);
+            pass.set_pipeline(&self.draw_grains[version]);
+            pass.set_bind_group(0, &s.draw_groups[version], &[]);
             pass.dispatch_workgroups(batches, 1, 1);
         }
         {
@@ -325,19 +364,21 @@ impl Scene {
                 timestamp_writes: self.timer.as_ref().map(GpuTimer::end),
             });
             let (x, y) = tiles(s.size);
-            pass.set_pipeline(&self.blend_trails);
-            pass.set_bind_group(0, &s.trail_groups[s.newest], &[]);
+            pass.set_pipeline(&self.blend_trails[version]);
+            pass.set_bind_group(0, &s.trail_groups[version][s.newest], &[]);
             pass.dispatch_workgroups(x, y, 1);
             s.newest = 1 - s.newest;
 
-            for (i, (group, &size)) in s.shrink_groups[s.newest].iter().zip(&s.glow_sizes).enumerate() {
-                pass.set_pipeline(if i == 0 { &self.pick_bright } else { &self.shrink });
+            let (steps, glow) = (&self.glow_steps[version], &s.glows[version]);
+            s.glow_shown = version;
+            for (i, (group, &size)) in glow.shrink_groups[s.newest].iter().zip(&s.glow_sizes).enumerate() {
+                pass.set_pipeline(if i == 0 { &steps.pick_bright } else { &steps.shrink });
                 let (x, y) = tiles(size);
                 pass.set_bind_group(0, group, &[]);
                 pass.dispatch_workgroups(x, y, 1);
             }
-            pass.set_pipeline(&self.grow);
-            for (group, &size) in s.grow_groups.iter().zip(&s.glow_sizes).rev() {
+            pass.set_pipeline(&steps.grow);
+            for (group, &size) in glow.grow_groups.iter().zip(&s.glow_sizes).rev() {
                 let (x, y) = tiles(size);
                 pass.set_bind_group(0, group, &[]);
                 pass.dispatch_workgroups(x, y, 1);
@@ -397,7 +438,7 @@ impl Scene {
             entries: &[
                 bind(0, self.frame_buffer.as_entire_binding()),
                 bind(1, tex(&s.trails[s.newest])),
-                bind(2, tex(&s.glow)),
+                bind(2, tex(&s.glows[s.glow_shown].result)),
                 bind(3, wgpu::BindingResource::Sampler(&self.sampler)),
                 bind(4, self.fits[slot].as_entire_binding()),
             ],
