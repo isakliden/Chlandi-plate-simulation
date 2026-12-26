@@ -32,7 +32,7 @@ Double-click a slider to reset it.
 - **Bluetooth headphones** play late. Raise *Sync delay* until kicks and picture meet, usually 100 to 250 ms.
 - **Several monitors.** Wallpaper and full screen both offer *All screens*: one picture across the whole desktop. `F11` repeats the last choice. In full screen the controls follow the mouse from monitor to monitor.
 - **Wallpaper.** Close the window and only the wallpaper stays, with an icon next to the clock. It pauses while another window covers it; across all screens, once every monitor is covered.
-- **Performance mode** (the lightning bolt) looks nearly the same for a fraction of the work. Fast monitors get a new picture only every second or later refresh, but never fewer than 60 a second; once the music has stopped, about 30. Grains and glow are drawn more cheaply. The gain is largest on fast monitors and across several. Seen from very close the sand is a little coarser.
+- **Performance mode** (the lightning bolt) looks nearly the same for a fraction of the work. On fast monitors the sand moves only every second or later refresh, but never fewer than 60 times a second; once the music has stopped, about 30. In between, the last picture is shown again. Grains and glow are drawn more cheaply. The gain is largest on fast monitors and across several. Seen from very close the sand is a little coarser.
 - **Recording** goes to `Videos\Chladni` as MP4 with sound, without the controls in the picture. 1440p takes roughly 350 MB a minute, because fine grain compresses badly.
 - **Settings and presets** are in `%APPDATA%\Chladni`. On the first start, presets of the old ChladniVisualizer are read once and translated; its own files are never changed.
 

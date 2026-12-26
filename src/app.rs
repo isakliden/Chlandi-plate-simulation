@@ -199,7 +199,7 @@ fn allowed_grains(now: f32, ms: f32, sand: f32, room: f32) -> f32 {
     }
 }
 
-/// How many monitor refreshes each picture stays up in performance mode. Whole
+/// How many monitor refreshes each picture is shown for in performance mode. Whole
 /// refreshes keep motion even: 144 Hz gives 72 pictures a second, or 36 while
 /// nothing plays; 60 Hz gives 60 or 30.
 fn refreshes(hz: f32, quiet: bool) -> u32 {
@@ -236,8 +236,10 @@ struct App {
     allowed: f32,
     judged: Instant,
     last_frame: Instant,
-    /// When the next picture is to be drawn, in performance mode.
-    due: Instant,
+    /// Time the sand has not moved for yet. In performance mode only every
+    /// second or later refresh moves it.
+    unmoved: f32,
+    grains: u32,
     /// Since when nothing has played or changed.
     quiet_since: Instant,
     last_check: Instant,
@@ -279,7 +281,8 @@ impl App {
             allowed: 1.0,
             judged: now,
             last_frame: now,
-            due: now,
+            unmoved: 0.0,
+            grains: 0,
             quiet_since: now,
             last_check: now,
             fps: 60.0,
@@ -749,30 +752,19 @@ impl App {
             return;
         }
 
-        // Time since the last picture, evened out to whole monitor refreshes.
-        let monitor_hz = self.current_hz();
-        let mut hz = monitor_hz;
-        let mut by_clock = false;
-        if self.settings.performance {
-            let quiet = self.quiet_since.elapsed() > QUIET_AFTER;
-            let every = refreshes(monitor_hz, quiet);
-            by_clock = every > 1;
-            hz /= every as f32;
-            let (now, wait) = (Instant::now(), Duration::from_secs_f32(1.0 / hz));
-            // On a steady beat, unless it has fallen behind.
-            self.due = if self.due + wait > now { self.due + wait } else { now + wait };
-            // Before the music starts again there must be room for its rate.
-            self.judge_speed(monitor_hz / refreshes(monitor_hz, false) as f32);
-        } else {
-            self.due = Instant::now();
-            self.judge_speed(hz);
-        }
+        // Time since the last refresh, evened out to whole ones.
+        let hz = self.current_hz();
         let mut dt = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
-        self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
         if (dt * hz - 1.0).abs() < 0.25 {
             dt = 1.0 / hz;
         }
+        // Also in performance mode a picture has to fit into one refresh. The
+        // time saved is there to be saved, not to be filled with more grains.
+        self.judge_speed(hz);
+        let every = if self.settings.performance { refreshes(hz, self.quiet_since.elapsed() > QUIET_AFTER) } else { 1 };
+        self.unmoved += dt;
+        let mut fresh = self.unmoved * hz > every as f32 - 0.5;
 
         let now = self.listener.now();
         let sound = self.listener.at(now - self.settings.sync_ms as f64 / 1000.0);
@@ -809,11 +801,19 @@ impl App {
             }
         }
         g.scene.performance = self.settings.performance;
+        let before = g.scene.size();
         g.scene.resize(&g.gpu, size);
         let size = g.scene.size();
+        fresh |= size != before;
         let wanted = look.grains.min(g.scene.most_grains());
         let grains = ((wanted as f32 * self.allowed) as u32).max(MIN_GRAINS.min(wanted));
-        let plan = self.motion.advance(dt, &sound, &look, size, grains);
+        // Between two pictures the last one is shown again. Pausing instead
+        // would be less even, and Windows would count the pause as work.
+        let plan = fresh.then(|| {
+            self.grains = grains;
+            self.fps += (1.0 / self.unmoved.max(1e-4) - self.fps) * 0.05;
+            self.motion.advance(std::mem::take(&mut self.unmoved), &sound, &look, size, grains)
+        });
 
         // The controls are laid out before anything waits for the monitor.
         let mut actions = Vec::new();
@@ -841,7 +841,7 @@ impl App {
                     recording: self.recorder.as_ref().map(|r| r.seconds),
                     fps: self.fps,
                     gpu_ms: g.scene.timer.as_ref().map_or(0.0, |t| t.milliseconds()),
-                    grains,
+                    grains: self.grains,
                     settings: &mut self.settings,
                 };
                 let state = &mut c.state;
@@ -859,12 +859,10 @@ impl App {
         }
 
         let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
-        let timer = g.scene.simulate(&g.gpu, &mut encoder, &plan);
+        let timer = plan.and_then(|plan| g.scene.simulate(&g.gpu, &mut encoder, &plan));
         let mut waiting = Vec::new();
         if main_on {
-            // The card counts as busy while a picture waits for the monitor. By
-            // the clock that is not needed; only full screen could tear.
-            g.main.wait_for_monitor(&g.gpu, !by_clock || self.settings.fullscreen);
+            g.main.wait_for_monitor(&g.gpu, true);
             if let Some(texture) = g.main.next(&g.gpu) {
                 let view = texture.texture.create_view(&Default::default());
                 let output = Output { view: &view, format: g.main.config.format, size: g.main.size() };
@@ -875,8 +873,8 @@ impl App {
                 waiting.push(texture);
             }
         }
-        if let Some(w) = g.wallpaper.as_mut().filter(|_| wall_on) {
-            w.pane.wait_for_monitor(&g.gpu, !main_on && !by_clock);
+        if let Some(w) = g.wallpaper.as_mut().filter(|_| wall_on && (fresh || !main_on)) {
+            w.pane.wait_for_monitor(&g.gpu, !main_on);
             if let Some(texture) = w.pane.next(&g.gpu) {
                 let view = texture.texture.create_view(&Default::default());
                 let output = Output { view: &view, format: w.pane.config.format, size: w.pane.size() };
@@ -884,7 +882,7 @@ impl App {
                 waiting.push(texture);
             }
         }
-        if let Some(r) = &mut self.recorder {
+        if let Some(r) = self.recorder.as_mut().filter(|_| fresh) {
             r.add(&g.gpu, &mut encoder, &mut g.scene, now - self.settings.sync_ms as f64 / 1000.0, 2);
         }
         g.gpu.queue.submit([encoder.finish()]);
@@ -905,13 +903,6 @@ impl App {
         for a in actions {
             self.act(a, events);
         }
-    }
-
-    /// True between two pictures in performance mode. When every refresh gets
-    /// a picture, the monitor itself sets the pace.
-    fn waiting(&self) -> bool {
-        let every = refreshes(self.current_hz(), self.quiet_since.elapsed() > QUIET_AFTER);
-        self.settings.performance && every > 1 && Instant::now() < self.due
     }
 
     fn current_hz(&self) -> f32 {
@@ -1076,13 +1067,9 @@ impl ApplicationHandler<tray::Command> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                // Windows asks for pictures of its own, too.
-                if self.waiting() {
-                    return;
-                }
                 self.housekeeping(events);
                 self.frame(events);
-                if self.main_visible() && !self.waiting() {
+                if self.main_visible() {
                     if let Some(g) = &self.graphics {
                         g.main.window.request_redraw();
                     }
@@ -1093,9 +1080,7 @@ impl ApplicationHandler<tray::Command> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if (self.main_visible() || self.wallpaper_visible()) && self.waiting() {
-            events.set_control_flow(ControlFlow::WaitUntil(self.due));
-        } else if self.main_visible() {
+        if self.main_visible() {
             if let Some(g) = &self.graphics {
                 g.main.window.request_redraw();
             }
@@ -1103,7 +1088,7 @@ impl ApplicationHandler<tray::Command> for App {
         } else if self.wallpaper_visible() {
             self.housekeeping(events);
             self.frame(events);
-            events.set_control_flow(if self.waiting() { ControlFlow::WaitUntil(self.due) } else { ControlFlow::Poll });
+            events.set_control_flow(ControlFlow::Poll);
         } else {
             self.housekeeping(events);
             events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250)));
