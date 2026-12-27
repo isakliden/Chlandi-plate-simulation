@@ -138,6 +138,7 @@ pub fn main(what: &str, folder: &Path) -> Result<(), String> {
             }
         }
         "ui" => ui_pictures(&gpu, folder),
+        "startup" => startup_entry()?,
         "cost" => costs(&gpu),
         "modes" => {
             for (grain_size, performance) in [(0.8, false), (0.8, true), (2.5, false), (2.5, true)] {
@@ -175,9 +176,23 @@ pub fn main(what: &str, folder: &Path) -> Result<(), String> {
 }
 
 /// Draws every page of the controls over a moving picture.
+/// Adds the startup entry and takes it away again. Leaves a real one alone.
+fn startup_entry() -> Result<(), String> {
+    use crate::startup::{enabled, set};
+    if enabled() {
+        return Err("Opening at startup is on, so there is nothing to test safely".to_owned());
+    }
+    set(true)?;
+    let on = enabled();
+    set(false)?;
+    println!("switched on: {on}, off again: {}", !enabled());
+    // Switching off twice is fine.
+    set(false)
+}
+
 fn ui_pictures(gpu: &Gpu, folder: &Path) {
     use crate::audio::capture::{AppEntry, DeviceEntry, DeviceKey, Lists, Source, State, Status};
-    use crate::presets::store::{Settings, Store};
+    use crate::presets::store::{Settings, Store, EACH_SCREEN};
     use crate::render::paint::Painter;
     use crate::ui::overlay::{Popup, Tab, UiState, View};
 
@@ -212,7 +227,7 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
     });
     let view = target.create_view(&Default::default());
     type Setup = fn(&mut UiState, &mut Settings, &mut Status);
-    let pages: [(&str, usize, Setup); 11] = [
+    let pages: [(&str, usize, Setup); 12] = [
         ("sound", 0, |_, _, _| {}),
         ("sources", 0, |u, _, _| u.sources_open = true),
         ("motion", 1, |u, _, _| u.tab = Tab::Motion),
@@ -222,6 +237,10 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
             s.look.trails = 0.7;
         }),
         ("look_more", 4, |u, _, _| (u.tab, u.look_more) = (Tab::Look, true)),
+        ("app", 0, |u, s, _| {
+            u.tab = Tab::App;
+            s.wallpaper_monitor = Some(EACH_SCREEN.to_owned());
+        }),
         ("presets", 5, |u, _, _| u.popup = Some(Popup::Presets)),
         ("shuffle", 6, |u, s, _| {
             u.popup = Some(Popup::Shuffle);
@@ -276,7 +295,8 @@ fn ui_pictures(gpu: &Gpu, folder: &Path) {
                         note_hz: sound.bass_hz,
                         presence: 1.0,
                         fullscreen: false,
-                        wallpaper: false,
+                        wallpaper: name == "wallpaper",
+                        at_startup: true,
                         monitors: &monitors,
                         screen: None,
                         recording: (name == "sources").then_some(75.0),

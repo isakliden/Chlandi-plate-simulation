@@ -1,14 +1,14 @@
 //! The program itself: windows, keys, the frame loop and what is remembered.
 
 use crate::audio::capture::Listener;
-use crate::presets::store::{Settings, Store, ALL_SCREENS};
+use crate::presets::store::{Settings, Store, ALL_SCREENS, EACH_SCREEN};
 use crate::render::{gpu::Gpu, paint::Painter, scene::Output, scene::Scene};
 use crate::shuffle::Shuffle;
 use crate::sim::{look::Look, look::MIN_GRAINS, motion::Motion};
 use crate::tray::{self, Tray};
 use crate::ui::overlay::{Action, UiState, View};
 use crate::record::{self, Recorder};
-use crate::wallpaper;
+use crate::{sight, startup, wallpaper};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -24,6 +24,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
+use winit::monitor::MonitorHandle;
 use winit::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Icon, Window, WindowId, WindowLevel};
@@ -32,7 +33,8 @@ use winit::window::{Fullscreen, Icon, Window, WindowId, WindowLevel};
 const FADE_BY_HAND: f32 = 0.7;
 const FADE_BY_SHUFFLE: f32 = 2.5;
 
-pub fn run(folder: PathBuf, stats: bool, never_pause: bool) -> Result<(), String> {
+/// With `hidden` only the icon next to the clock shows, and the wallpaper.
+pub fn run(folder: PathBuf, hidden: bool, stats: bool, never_pause: bool) -> Result<(), String> {
     let mut builder = EventLoop::<tray::Command>::with_user_event();
     let proxy = Arc::new(OnceLock::<EventLoopProxy<tray::Command>>::new());
     let (wake, for_hook) = (wake_message(), Arc::clone(&proxy));
@@ -47,7 +49,8 @@ pub fn run(folder: PathBuf, stats: bool, never_pause: bool) -> Result<(), String
     let events = builder.build().map_err(|e| e.to_string())?;
     let _ = proxy.set(events.create_proxy());
     let mut app = App::new(folder, events.create_proxy());
-    (app.stats, app.never_pause) = (stats, never_pause);
+    (app.hidden, app.stats, app.never_pause) = (hidden, stats, never_pause);
+    sight::watch_screens();
     events.run_app(&mut app).map_err(|e| e.to_string())?;
     app.save_now();
     app.failed.map_or(Ok(()), Err)
@@ -57,14 +60,17 @@ fn wake_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("ChladniShowWindow")) }
 }
 
-/// If the program is already running, brings that one up. It may be hidden
-/// behind the wallpaper icon.
-pub fn wake_other() -> bool {
+/// Whether the program runs already. With `wake` that one is brought up; it
+/// may be hidden next to the clock.
+pub fn already_running(wake: bool) -> bool {
     unsafe {
         // Never closed on purpose: Windows frees it when the program ends.
         let Ok(_) = CreateMutexW(None, false, w!("Local\\ChladniVisualizerRunning")) else { return false };
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
+        }
+        if !wake {
+            return true;
         }
         let Ok(other) = FindWindowW(None, w!("Chladni")) else { return false };
         // Windows lets only the program in front hand over the focus.
@@ -157,12 +163,20 @@ struct Controls {
     state: UiState,
 }
 
-struct Backdrop {
+/// One window of the wallpaper.
+struct Sheet {
     pane: Pane,
-    monitor: String,
     area: [i32; 4],
-    covered: bool,
-    tray: Option<Tray>,
+    hz: f32,
+    unseen: bool,
+    /// Seconds since it last got a picture.
+    waited: f32,
+}
+
+struct Backdrop {
+    /// A monitor's name, [`ALL_SCREENS`] or [`EACH_SCREEN`].
+    place: String,
+    sheets: Vec<Sheet>,
 }
 
 /// Everything tied to the graphics card. Rebuilt if the driver resets.
@@ -183,6 +197,11 @@ struct Monitor {
 const LEAST_GRAINS: f32 = 0.4;
 /// Silence this long and the sand has settled.
 const QUIET_AFTER: Duration = Duration::from_millis(1500);
+
+/// Out of sight this long, it also stops listening.
+const ASLEEP_AFTER: Duration = Duration::from_secs(10);
+/// How long to wait for the desktop when it is not there yet, or restarting.
+const DESKTOP_WAIT: Duration = Duration::from_secs(60);
 
 /// The share of the chosen grains to draw next. `ms` is what a frame takes,
 /// `sand` the part of it that shrinks with fewer grains, `room` the time there is.
@@ -206,6 +225,15 @@ fn refreshes(hz: f32, quiet: bool) -> u32 {
     let least = if quiet { 30.0 } else { 60.0 };
     // Monitors often run slightly below their round number.
     ((hz / least + 0.05) as u32).max(1)
+}
+
+fn area_of(m: &MonitorHandle) -> [i32; 4] {
+    let (at, size) = (m.position(), m.size());
+    [at.x, at.y, size.width as i32, size.height as i32]
+}
+
+fn hz_of(m: &MonitorHandle) -> f32 {
+    m.refresh_rate_millihertz().map_or(60.0, |v| v as f32 / 1000.0)
 }
 
 /// The smallest box around `[x, y, width, height]` boxes.
@@ -249,7 +277,17 @@ struct App {
     clicked: Instant,
     started: Instant,
     cursor_hidden: bool,
+    tray: Option<Tray>,
+    /// The window is only an icon next to the clock.
     hidden: bool,
+    /// Full screen has to wait until a window hidden from the start is shown.
+    full_later: bool,
+    /// Other windows are in front of all of ours, or nobody is there.
+    unseen: bool,
+    seen_at: Instant,
+    at_startup: bool,
+    /// A wallpaper to bring back once there is a desktop, and until when.
+    missing: Option<(String, Instant)>,
     /// The window covers several monitors right now.
     spanning: bool,
     /// Print measurements, for testing.
@@ -291,7 +329,13 @@ impl App {
             clicked: now,
             started: now,
             cursor_hidden: false,
+            tray: None,
             hidden: false,
+            full_later: false,
+            unseen: false,
+            seen_at: now,
+            at_startup: false,
+            missing: None,
             spanning: false,
             stats: false,
             never_pause: false,
@@ -360,12 +404,7 @@ impl App {
             if out.iter().any(|o| o.name == name) {
                 name = format!("{name} ({})", out.len() + 1);
             }
-            let (at, size) = (m.position(), m.size());
-            out.push(Monitor {
-                name,
-                area: [at.x, at.y, size.width as i32, size.height as i32],
-                hz: m.refresh_rate_millihertz().map_or(60.0, |v| v as f32 / 1000.0),
-            });
+            out.push(Monitor { name, area: area_of(&m), hz: hz_of(&m) });
         }
         self.monitors = out;
     }
@@ -423,9 +462,6 @@ impl App {
                 self.shuffle.restart();
                 let words = if self.settings.shuffle { "Auto-shuffle on" } else { "Auto-shuffle off" };
                 self.say(words);
-                if let Some(tray) = self.graphics.as_ref().and_then(|g| g.wallpaper.as_ref()?.tray.as_ref()) {
-                    tray.show_shuffle(self.settings.shuffle);
-                }
             }
             Action::SaveAs(name) => {
                 let at = self.store.save_look(&name, &self.settings.look);
@@ -467,10 +503,10 @@ impl App {
                     self.stop_wallpaper();
                 } else {
                     let name = self.settings.wallpaper_monitor.clone();
-                    self.start_wallpaper(events, name);
+                    self.start_wallpaper(events, name, true);
                 }
             }
-            Action::WallpaperOn(name) => self.start_wallpaper(events, Some(name)),
+            Action::WallpaperOn(name) => self.start_wallpaper(events, Some(name), true),
             Action::Performance => {
                 self.settings.performance = !self.settings.performance;
                 let words = if self.settings.performance {
@@ -479,6 +515,14 @@ impl App {
                     "Performance mode off"
                 };
                 self.say(words);
+            }
+            Action::Startup(on) => {
+                match startup::set(on) {
+                    Ok(()) if on => self.say("Opens next to the clock when Windows starts"),
+                    Ok(()) => self.say("No longer opens when Windows starts"),
+                    Err(e) => self.say(e),
+                }
+                self.at_startup = startup::enabled();
             }
             Action::Record => {
                 if self.recorder.is_some() {
@@ -574,19 +618,27 @@ impl App {
 
     // -------------------------------------------------- wallpaper
 
-    fn start_wallpaper(&mut self, events: &ActiveEventLoop, monitor: Option<String>) {
+    /// The parts of the desktop a wallpaper goes on, and how fast they are.
+    /// While the chosen monitor is away, the main one stands in for it.
+    fn places(&self, place: &str) -> Vec<([i32; 4], f32)> {
+        let mut each = self.monitors.iter().map(|m| (m.area, m.hz));
+        match place {
+            ALL_SCREENS => vec![(self.desktop(), each.map(|m| m.1).fold(0.0, f32::max))],
+            EACH_SCREEN => each.collect(),
+            name => self.monitors.iter().find(|m| m.name == name).map(|m| (m.area, m.hz)).or(each.next()).into_iter().collect(),
+        }
+    }
+
+    /// `by_hand` is false when a wallpaper only comes back, after a start or
+    /// when the monitors changed.
+    fn start_wallpaper(&mut self, events: &ActiveEventLoop, place: Option<String>, by_hand: bool) {
         self.look_up_monitors(events);
-        let (name, area) = if monitor.as_deref() == Some(ALL_SCREENS) {
-            (ALL_SCREENS.to_owned(), self.desktop())
-        } else {
-            let Some(m) = self.monitors.iter().find(|m| Some(&m.name) == monitor.as_ref()).or(self.monitors.first()) else { return };
-            (m.name.clone(), m.area)
-        };
+        let Some(place) = place.or(self.monitors.first().map(|m| m.name.clone())) else { return };
+        let areas = self.places(&place);
+        let missing = self.missing.take();
         self.stop_wallpaper();
-        let proxy = self.proxy.clone();
-        let shuffling = self.settings.shuffle;
         let Some(g) = &mut self.graphics else { return };
-        let result = (|| {
+        let open = |&(area, hz): &([i32; 4], f32)| {
             let attributes = Window::default_attributes()
                 .with_title("Chladni wallpaper")
                 .with_decorations(false)
@@ -601,23 +653,30 @@ impl App {
                 _ => return Err("No window handle".to_owned()),
             };
             wallpaper::attach(handle, area)?;
-            let pane = Pane::new(&g.gpu, window)?;
-            let tray = Tray::new(shuffling, move |c| {
-                let _ = proxy.send_event(c);
-            });
-            Ok(Backdrop { pane, monitor: name.clone(), area, covered: false, tray: tray.map_err(|e| eprintln!("[tray] {e}")).ok() })
-        })();
-        match result {
-            Ok(w) => {
-                g.wallpaper = Some(w);
-                self.settings.wallpaper_monitor = Some(name.clone());
-                self.settings.wallpaper = true;
-                let place = if name == ALL_SCREENS { "all screens" } else { &name };
-                self.say(format!("Wallpaper on {place}. Close this window to leave only the wallpaper."));
+            Ok(Sheet { pane: Pane::new(&g.gpu, window)?, area, hz, unseen: false, waited: 1.0 })
+        };
+        let sheets = if areas.is_empty() { Err("No screen was found".to_owned()) } else { areas.iter().map(open).collect() };
+        self.settings.wallpaper_monitor = Some(place.clone());
+        self.settings.wallpaper = sheets.is_ok() || !by_hand;
+        match sheets {
+            Ok(sheets) => {
+                let words = match place.as_str() {
+                    ALL_SCREENS => "One wallpaper across all screens",
+                    EACH_SCREEN => "The same wallpaper on every screen",
+                    name => &format!("Wallpaper on {name}"),
+                };
+                g.wallpaper = Some(Backdrop { place, sheets });
+                if by_hand {
+                    self.say(format!("{words}. Close this window to leave only the wallpaper."));
+                }
             }
+            Err(e) if by_hand => self.say(format!("Wallpaper did not work: {e}")),
             Err(e) => {
-                self.settings.wallpaper = false;
-                self.say(format!("Wallpaper did not work: {e}"));
+                if missing.is_none() {
+                    eprintln!("[wallpaper] {e}");
+                }
+                let until = missing.map_or_else(|| Instant::now() + DESKTOP_WAIT, |m| m.1);
+                self.missing = (Instant::now() < until).then_some((place, until));
             }
         }
     }
@@ -628,17 +687,56 @@ impl App {
                 wallpaper::repaint_desktop();
             }
         }
+        self.missing = None;
         self.settings.wallpaper = false;
     }
 
-    fn show_window(&mut self, visible: bool) {
-        self.hidden = !visible;
+    // -------------------------------------------------- window and tray
+
+    fn show_window(&mut self) {
+        (self.hidden, self.unseen) = (false, false);
+        if std::mem::take(&mut self.full_later) {
+            self.set_fullscreen(true);
+        }
         if let Some(g) = &self.graphics {
-            g.main.window.set_visible(visible);
-            if visible {
-                g.main.window.set_minimized(false);
-                g.main.window.focus_window();
+            g.main.window.set_visible(true);
+            g.main.window.set_minimized(false);
+            g.main.window.focus_window();
+        }
+    }
+
+    /// Leaves only the icon next to the clock.
+    fn hide_window(&mut self) {
+        self.stop_recording();
+        self.hidden = true;
+        self.look_after_tray();
+        // Without the icon there would be no way back in.
+        self.hidden = self.tray.is_some();
+        if let Some(g) = &self.graphics {
+            if self.hidden {
+                g.main.window.set_visible(false);
+            } else {
+                g.main.window.set_minimized(true);
             }
+        }
+    }
+
+    /// The icon is there while the window is hidden or the wallpaper is on.
+    fn look_after_tray(&mut self) {
+        let wallpaper = self.graphics.as_ref().is_some_and(|g| g.wallpaper.is_some());
+        if !self.hidden && !wallpaper {
+            self.tray = None;
+            return;
+        }
+        if self.tray.is_none() {
+            let proxy = self.proxy.clone();
+            let tray = Tray::new(move |c| {
+                let _ = proxy.send_event(c);
+            });
+            self.tray = tray.map_err(|e| eprintln!("[tray] {e}")).ok();
+        }
+        if let Some(tray) = &self.tray {
+            tray.show(wallpaper, self.settings.shuffle, self.settings.performance);
         }
     }
 
@@ -653,7 +751,10 @@ impl App {
 
     /// Things that are fine to look at only twice a second.
     fn housekeeping(&mut self, events: &ActiveEventLoop) {
-        if self.last_check.elapsed() < Duration::from_millis(500) {
+        // More often while something is out of sight, to be back quickly.
+        let sheets = |g: &Graphics| g.wallpaper.as_ref().is_some_and(|w| w.sheets.iter().any(|s| s.unseen));
+        let pause = if self.unseen || self.graphics.as_ref().is_some_and(sheets) { 200 } else { 500 };
+        if self.last_check.elapsed() < Duration::from_millis(pause) {
             return;
         }
         self.last_check = Instant::now();
@@ -666,6 +767,14 @@ impl App {
         if let Some(words) = self.store.trouble.take() {
             self.say(words);
         }
+        let same = |(m, known): (_, &Monitor)| (area_of(&m), hz_of(&m)) == (known.area, known.hz);
+        if events.available_monitors().count() != self.monitors.len() || !events.available_monitors().zip(&self.monitors).all(same) {
+            self.look_up_monitors(events);
+        }
+        let always = self.never_pause || self.recorder.is_some();
+        let nobody = !always && sight::nobody_there();
+        let app = !always && self.settings.pause_for_apps && sight::full_screen_app(self.monitors.iter().map(|m| m.area));
+        let wanted = self.graphics.as_ref().and_then(|g| g.wallpaper.as_ref()).map(|w| self.places(&w.place));
         let mut again = None;
         if let Some(g) = &mut self.graphics {
             let w = &g.main.window;
@@ -677,24 +786,37 @@ impl App {
                     self.settings.window_at = w.outer_position().ok().map(|p| [p.x, p.y]);
                 }
             }
+            if !self.hidden && w.is_minimized() != Some(true) {
+                let (at, size) = (w.inner_position().unwrap_or_default(), w.inner_size());
+                let area = [at.x, at.y, size.width as i32, size.height as i32];
+                self.unseen = nobody || !always && sight::unseen(area, Some(g.main.handle()));
+            }
             if let Some(b) = &mut g.wallpaper {
-                let mut screens = events.available_monitors().map(|m| {
-                    let (at, size) = (m.position(), m.size());
-                    [at.x, at.y, size.width as i32, size.height as i32]
-                });
-                let all = b.monitor == ALL_SCREENS;
-                let moved = if all { around(screens) != b.area } else { !screens.any(|s| s == b.area) };
-                // Across all screens it is worth drawing while any is in sight.
-                let hidden = if all { self.monitors.iter().all(|m| wallpaper::covered(m.area)) } else { wallpaper::covered(b.area) };
-                b.covered = !self.never_pause && hidden;
-                if moved || !wallpaper::alive(b.pane.handle()) {
-                    again = Some(b.monitor.clone());
+                for s in &mut b.sheets {
+                    // Across all screens it is worth drawing while any is in sight.
+                    let all = b.place == ALL_SCREENS;
+                    let covered = |s: &Sheet| if all { self.monitors.iter().all(|m| sight::unseen(m.area, None)) } else { sight::unseen(s.area, None) };
+                    s.unseen = nobody || app || !always && covered(s);
+                }
+                let now = b.sheets.iter().map(|s| (s.area, s.hz));
+                if wanted.is_some_and(|w| !w.into_iter().eq(now)) || b.sheets.iter().any(|s| !wallpaper::alive(s.pane.handle())) {
+                    again = Some(b.place.clone());
                 }
             }
         }
-        if let Some(monitor) = again {
-            self.start_wallpaper(events, Some(monitor));
+        if let Some(place) = again {
+            self.start_wallpaper(events, Some(place), false);
+        } else if let Some((place, _)) = self.missing.clone() {
+            self.start_wallpaper(events, Some(place), false);
         }
+        if self.main_visible() || self.wallpaper_visible() {
+            self.seen_at = Instant::now();
+        }
+        self.listener.set_asleep(!always && self.seen_at.elapsed() > ASLEEP_AFTER);
+        if self.main_visible() {
+            self.at_startup = startup::enabled();
+        }
+        self.look_after_tray();
         self.save_now();
     }
 
@@ -703,14 +825,14 @@ impl App {
         let s = self.listener.status();
         let f = self.listener.at(self.listener.now());
         eprintln!(
-            "fps {:.0} gpu {:.1} ms (sand {:.1}) allowed {:.2} size {:?} main {} wall {} preset '{}' {:?} '{}' bass {:.2} kicks {:.1}",
+            "fps {:.0} gpu {:.1} ms (sand {:.1}) allowed {:.2} size {:?} main {} wall {:?} preset '{}' {:?} '{}' bass {:.2} kicks {:.1}",
             self.fps,
             g.scene.timer.as_ref().map_or(0.0, |t| t.milliseconds()),
             g.scene.timer.as_ref().map_or(0.0, |t| t.sand_milliseconds()),
             self.allowed,
             g.scene.size(),
             self.main_visible(),
-            self.wallpaper_visible(),
+            g.wallpaper.iter().flat_map(|w| &w.sheets).map(|s| !s.unseen).collect::<Vec<_>>(),
             self.settings.preset,
             s.state,
             s.what,
@@ -721,11 +843,11 @@ impl App {
 
     fn main_visible(&self) -> bool {
         let Some(g) = &self.graphics else { return false };
-        !self.hidden && g.main.window.is_minimized() != Some(true)
+        !self.hidden && !self.unseen && g.main.window.is_minimized() != Some(true)
     }
 
     fn wallpaper_visible(&self) -> bool {
-        self.graphics.as_ref().and_then(|g| g.wallpaper.as_ref()).is_some_and(|w| !w.covered)
+        self.graphics.as_ref().and_then(|g| g.wallpaper.as_ref()).is_some_and(|w| w.sheets.iter().any(|s| !s.unseen))
     }
 
     /// Fewer grains if the card is too slow for the monitor, more if it can.
@@ -795,9 +917,14 @@ impl App {
         let area = |s: [u32; 2]| s[0] as u64 * s[1] as u64;
         // One picture for both places, as sharp as the bigger one needs.
         let mut size = if main_on { g.main.size() } else { [0, 0] };
-        if let Some(w) = g.wallpaper.as_ref().filter(|_| wall_on) {
-            if area(w.pane.size()) > area(size) {
-                size = w.pane.size();
+        let mut lead = None;
+        for (i, s) in g.wallpaper.iter().flat_map(|w| &w.sheets).enumerate().filter(|(_, s)| !s.unseen) {
+            if area(s.pane.size()) > area(size) {
+                size = s.pane.size();
+            }
+            // The fastest monitor sets the pace.
+            if !main_on && lead.is_none_or(|(_, hz)| s.hz > hz) {
+                lead = Some((i, s.hz));
             }
         }
         g.scene.performance = self.settings.performance;
@@ -836,6 +963,7 @@ impl App {
                     presence: sound.presence,
                     fullscreen: self.settings.fullscreen,
                     wallpaper: g.wallpaper.is_some(),
+                    at_startup: self.at_startup,
                     monitors: &names,
                     screen,
                     recording: self.recorder.as_ref().map(|r| r.seconds),
@@ -873,17 +1001,24 @@ impl App {
                 waiting.push(texture);
             }
         }
-        if let Some(w) = g.wallpaper.as_mut().filter(|_| wall_on && (fresh || !main_on)) {
-            w.pane.wait_for_monitor(&g.gpu, !main_on);
+        for (i, w) in g.wallpaper.iter_mut().flat_map(|w| &mut w.sheets).enumerate().filter(|(_, s)| !s.unseen) {
+            let leads = lead.is_some_and(|(at, _)| at == i);
+            w.waited += dt;
+            // The others get no more pictures than their monitor can show.
+            if !leads && !(fresh && w.waited * w.hz > 0.7) {
+                continue;
+            }
+            w.waited = 0.0;
+            w.pane.wait_for_monitor(&g.gpu, leads);
             if let Some(texture) = w.pane.next(&g.gpu) {
                 let view = texture.texture.create_view(&Default::default());
                 let output = Output { view: &view, format: w.pane.config.format, size: w.pane.size() };
-                g.scene.show(&g.gpu, &mut encoder, &output, 1);
+                g.scene.show(&g.gpu, &mut encoder, &output, 2 + i);
                 waiting.push(texture);
             }
         }
         if let Some(r) = self.recorder.as_mut().filter(|_| fresh) {
-            r.add(&g.gpu, &mut encoder, &mut g.scene, now - self.settings.sync_ms as f64 / 1000.0, 2);
+            r.add(&g.gpu, &mut encoder, &mut g.scene, now - self.settings.sync_ms as f64 / 1000.0, 1);
         }
         g.gpu.queue.submit([encoder.finish()]);
         if let Some(r) = &mut self.recorder {
@@ -907,13 +1042,10 @@ impl App {
 
     fn current_hz(&self) -> f32 {
         let Some(g) = &self.graphics else { return 60.0 };
-        let fastest = self.monitors.iter().map(|m| m.hz).fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.max(b))));
         let shown = if self.main_visible() {
             g.main.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|v| v as f32 / 1000.0)
-        } else if g.wallpaper.as_ref().is_some_and(|w| w.monitor == ALL_SCREENS) {
-            fastest
         } else {
-            g.wallpaper.as_ref().and_then(|w| self.monitors.iter().find(|m| m.name == w.monitor)).map(|m| m.hz)
+            g.wallpaper.iter().flat_map(|w| &w.sheets).filter(|s| !s.unseen).map(|s| s.hz).reduce(f32::max)
         };
         shown.unwrap_or(60.0)
     }
@@ -923,7 +1055,7 @@ impl App {
         self.stop_recording();
         let Some(old) = self.graphics.take() else { return };
         let window = Arc::clone(&old.main.window);
-        let wallpaper = old.wallpaper.as_ref().map(|w| w.monitor.clone());
+        let wallpaper = old.wallpaper.as_ref().map(|w| w.place.clone());
         drop(old);
         match self.open_graphics(window) {
             Ok(g) => self.graphics = Some(g),
@@ -933,7 +1065,7 @@ impl App {
             }
         }
         if wallpaper.is_some() {
-            self.start_wallpaper(events, wallpaper);
+            self.start_wallpaper(events, wallpaper, false);
         }
     }
 
@@ -987,32 +1119,47 @@ impl ApplicationHandler<tray::Command> for App {
             return;
         }
         let (fullscreen, wallpaper) = (self.settings.fullscreen, self.settings.wallpaper);
-        self.set_fullscreen(fullscreen);
+        if let Some(g) = &self.graphics {
+            let proxy = self.proxy.clone();
+            tray::catch_minimise(g.main.handle(), move |c| {
+                let _ = proxy.send_event(c);
+            });
+        }
         self.last_frame = Instant::now();
-        self.frame(events);
-        self.show_window(true);
+        if self.hidden {
+            self.full_later = fullscreen;
+            self.look_after_tray();
+        } else {
+            self.set_fullscreen(fullscreen);
+            self.frame(events);
+            self.show_window();
+        }
         if self.stats {
             eprintln!("visible after {:.2} s", self.started.elapsed().as_secs_f32());
         }
         if wallpaper {
             let monitor = self.settings.wallpaper_monitor.clone();
-            self.start_wallpaper(events, monitor);
+            self.start_wallpaper(events, monitor, false);
         }
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, command: tray::Command) {
         match command {
-            tray::Command::Open => self.show_window(true),
+            tray::Command::Open => self.show_window(),
             tray::Command::Next => self.act(Action::Next, events),
             tray::Command::Shuffle => self.act(Action::Shuffle, events),
-            tray::Command::StopWallpaper => {
-                self.stop_wallpaper();
-                if self.hidden {
-                    events.exit();
+            tray::Command::Performance => self.act(Action::Performance, events),
+            tray::Command::Wallpaper => self.act(Action::Wallpaper, events),
+            tray::Command::Minimised if self.settings.minimise_to_tray => self.hide_window(),
+            tray::Command::Minimised => {
+                if let Some(g) = &self.graphics {
+                    g.main.window.set_minimized(true);
                 }
             }
             tray::Command::Quit => events.exit(),
         }
+        // Windows changes a tick by itself; this sets it right.
+        self.look_after_tray();
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -1028,14 +1175,13 @@ impl ApplicationHandler<tray::Command> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                // Without the icon there would be no way back in.
-                if g.wallpaper.as_ref().is_some_and(|w| w.tray.is_some()) {
-                    self.stop_recording();
-                    self.show_window(false);
+                if g.wallpaper.is_some() {
+                    self.hide_window();
                 } else {
                     events.exit();
                 }
             }
+            WindowEvent::Focused(true) if self.unseen => self.unseen = false,
             WindowEvent::Resized(size) => g.main.resize(&g.gpu, size),
             // Above the taskbar while in use, but never in the way of another
             // program that was switched to.
@@ -1091,7 +1237,7 @@ impl ApplicationHandler<tray::Command> for App {
             events.set_control_flow(ControlFlow::Poll);
         } else {
             self.housekeeping(events);
-            events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250)));
+            events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(200)));
         }
     }
 

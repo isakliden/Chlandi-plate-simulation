@@ -23,6 +23,8 @@ fn yes() -> bool {
 
 /// Stands for one picture across all monitors.
 pub const ALL_SCREENS: &str = "All screens";
+/// Stands for the same picture on each monitor.
+pub const EACH_SCREEN: &str = "Each screen";
 
 /// Everything remembered between runs that is not part of a look.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,9 +38,14 @@ pub struct Settings {
     pub shuffle: bool,
     pub shuffle_minutes: f32,
     pub panel_open: bool,
-    /// Which monitor the wallpaper goes on, by name, or [`ALL_SCREENS`].
+    /// Which monitor the wallpaper goes on, by name, or
+    /// [`ALL_SCREENS`] or [`EACH_SCREEN`].
     pub wallpaper_monitor: Option<String>,
     pub wallpaper: bool,
+    /// The minimise button hides the window next to the clock.
+    pub minimise_to_tray: bool,
+    /// Nothing is drawn while another program fills a screen.
+    pub pause_for_apps: bool,
     pub window_size: [u32; 2],
     pub window_at: Option<[i32; 2]>,
     pub maximized: bool,
@@ -62,6 +69,8 @@ impl Default for Settings {
             panel_open: true,
             wallpaper_monitor: None,
             wallpaper: false,
+            minimise_to_tray: true,
+            pause_for_apps: false,
             window_size: [1600, 900],
             window_at: None,
             maximized: false,

@@ -13,6 +13,7 @@ pub fn show(ui: &mut Ui, state: &mut UiState, view: &mut View, actions: &mut Vec
         Tab::Sound => sound(ui, state, view, accent),
         Tab::Motion => motion(ui, state, view, accent),
         Tab::Look => look(ui, state, view, actions, accent),
+        Tab::App => app(ui, view, actions, accent),
     }
 }
 
@@ -429,6 +430,28 @@ fn look(ui: &mut Ui, state: &mut UiState, view: &mut View, actions: &mut Vec<Act
             actions.push(Action::RestoreBuiltIn);
         }
     });
+}
+
+// ----------------------------------------------------------------- app
+
+fn app(ui: &mut Ui, view: &mut View, actions: &mut Vec<Action>, accent: Color32) {
+    let mut on = view.at_startup;
+    let help = "Starts next to the clock when you sign in, without a window. A wallpaper that was on comes back.";
+    if toggle(ui, "Open when Windows starts", help, &mut on, accent).changed() {
+        actions.push(Action::Startup(on));
+    }
+    let help = "The minimise button hides the window next to the clock instead of on the taskbar.";
+    toggle(ui, "Minimise to tray", help, &mut view.settings.minimise_to_tray, accent);
+    let help = "While a game or video fills one screen, the wallpaper on the others stands still, so the game gets the whole graphics card.";
+    toggle(ui, "Pause for full-screen apps", help, &mut view.settings.pause_for_apps, accent);
+    let mut on = view.settings.performance;
+    let help = "Nearly the same picture for much less work on the graphics card.";
+    if toggle(ui, "Performance mode", help, &mut on, accent).changed() {
+        actions.push(Action::Performance);
+    }
+    ui.add_space(4.0);
+    let words = "Nothing is drawn while no one can see it: behind other windows, in the tray, with the screens off or the PC locked.";
+    ui.colored_label(FAINT, egui::RichText::new(words).size(12.0));
 }
 
 fn grain_text(v: f32) -> String {

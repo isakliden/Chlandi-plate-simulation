@@ -8,7 +8,9 @@ mod record;
 mod render;
 mod selftest;
 mod shuffle;
+mod sight;
 mod sim;
+mod startup;
 mod tray;
 mod ui;
 mod wallpaper;
@@ -33,12 +35,17 @@ fn main() {
         _ => {
             // "--data-dir <folder>" keeps a second set of settings, e.g. for a test.
             let folder = args.iter().position(|a| a == "--data-dir").and_then(|i| args.get(i + 1));
-            if folder.is_none() && app::wake_other() {
+            let has = |name: &str| args.iter().any(|a| a == name);
+            // Started by Windows, it stays out of the way.
+            let hidden = has(startup::FLAG);
+            if folder.is_none() && app::already_running(!hidden) {
                 return;
             }
+            if folder.is_none() {
+                startup::repair();
+            }
             let folder = folder.map_or_else(presets::store::Store::default_folder, std::path::PathBuf::from);
-            let has = |name: &str| args.iter().any(|a| a == name);
-            if let Err(e) = app::run(folder, has("--stats"), has("--never-pause")) {
+            if let Err(e) = app::run(folder, hidden, has("--stats"), has("--never-pause")) {
                 eprintln!("{e}");
                 show_error(&e);
             }

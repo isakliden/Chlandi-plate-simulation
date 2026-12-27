@@ -1,5 +1,9 @@
-//! The icon next to the clock, there while the wallpaper is on.
+//! The icon next to the clock, there while the wallpaper is on or the window
+//! is hidden.
 
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{SC_MINIMIZE, WM_SYSCOMMAND};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -8,26 +12,36 @@ pub enum Command {
     Open,
     Next,
     Shuffle,
-    StopWallpaper,
+    Performance,
+    Wallpaper,
     Quit,
+    /// The window's minimise button was used. Not from the menu.
+    Minimised,
 }
 
 pub struct Tray {
     _icon: TrayIcon,
     shuffle: CheckMenuItem,
+    performance: CheckMenuItem,
+    wallpaper: CheckMenuItem,
 }
 
 impl Tray {
     /// `send` is called from Windows' message handling on the main thread.
-    pub fn new(shuffling: bool, send: impl Fn(Command) + Send + Sync + Clone + 'static) -> Result<Self, String> {
+    pub fn new(send: impl Fn(Command) + Send + Sync + Clone + 'static) -> Result<Self, String> {
         let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
-        let shuffle = CheckMenuItem::with_id("shuffle", "Auto-shuffle", true, shuffling, None);
+        let check = |id: &str, text: &str| CheckMenuItem::with_id(id, text, true, false, None);
+        let shuffle = check("shuffle", "Auto-shuffle");
+        let performance = check("performance", "Performance mode");
+        let wallpaper = check("wallpaper", "Wallpaper");
         let menu = Menu::with_items(&[
             &item("open", "Open Chladni"),
             &item("next", "Next preset"),
-            &shuffle,
             &PredefinedMenuItem::separator(),
-            &item("stop", "Turn off wallpaper"),
+            &wallpaper,
+            &shuffle,
+            &performance,
+            &PredefinedMenuItem::separator(),
             &item("quit", "Quit"),
         ])
         .map_err(|e| e.to_string())?;
@@ -37,7 +51,8 @@ impl Tray {
                 "open" => Command::Open,
                 "next" => Command::Next,
                 "shuffle" => Command::Shuffle,
-                "stop" => Command::StopWallpaper,
+                "performance" => Command::Performance,
+                "wallpaper" => Command::Wallpaper,
                 _ => Command::Quit,
             };
             on_menu(command);
@@ -52,15 +67,39 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Chladni wallpaper")
+            .with_tooltip("Chladni")
             .with_icon(icon)
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { _icon: icon, shuffle })
+        Ok(Self { _icon: icon, shuffle, performance, wallpaper })
     }
 
-    pub fn show_shuffle(&self, on: bool) {
-        self.shuffle.set_checked(on);
+    /// Sets the ticks in the menu.
+    pub fn show(&self, wallpaper: bool, shuffle: bool, performance: bool) {
+        self.wallpaper.set_checked(wallpaper);
+        self.shuffle.set_checked(shuffle);
+        self.performance.set_checked(performance);
+    }
+}
+
+/// Calls `send` in place of minimising when the window's own button, menu or
+/// taskbar entry asks for it. Showing the desktop (Win+D) is not caught, so
+/// the window comes back from that as usual.
+pub fn catch_minimise(window: isize, send: impl Fn(Command) + 'static) {
+    type Send = Box<dyn Fn(Command)>;
+    unsafe extern "system" fn hook(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, send: usize) -> LRESULT {
+        // The low four bits are for Windows' own use.
+        if msg == WM_SYSCOMMAND && w.0 as u32 & 0xFFF0 == SC_MINIMIZE {
+            (*(send as *const Send))(Command::Minimised);
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+    // Lives as long as the window, which is as long as the program.
+    let send: Send = Box::new(send);
+    let send: &'static Send = Box::leak(Box::new(send));
+    unsafe {
+        let _ = SetWindowSubclass(HWND(window as *mut _), Some(hook), 1, send as *const Send as usize);
     }
 }
 

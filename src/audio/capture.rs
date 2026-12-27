@@ -139,6 +139,7 @@ struct Shared {
     /// Outputs found to be [`State::Deaf`], and when.
     deaf: Mutex<Vec<(String, Instant)>>,
     scout_now: AtomicBool,
+    asleep: AtomicBool,
     quit: AtomicBool,
 }
 
@@ -163,6 +164,7 @@ impl Listener {
             tap: Mutex::default(),
             deaf: Mutex::default(),
             scout_now: AtomicBool::new(true),
+            asleep: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         });
         for (name, body) in [("scout", scout as fn(&Shared)), ("listener", listen)] {
@@ -189,6 +191,14 @@ impl Listener {
     pub fn set_source(&self, source: Source) {
         *lock(&self.shared.source) = source;
         self.shared.scout_now.store(true, Ordering::Relaxed);
+    }
+
+    /// Stops listening while nobody looks. An open sound stream also keeps
+    /// the PC from going to sleep.
+    pub fn set_asleep(&self, asleep: bool) {
+        if self.shared.asleep.swap(asleep, Ordering::Relaxed) && !asleep {
+            self.shared.scout_now.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -245,6 +255,11 @@ fn scout(shared: &Shared) {
     let mut last_heard: Option<(DeviceKey, Instant)> = None;
     let mut wait = Duration::ZERO;
     while !shared.quit.load(Ordering::Relaxed) {
+        if shared.asleep.load(Ordering::Relaxed) {
+            *lock(&shared.target) = Target::None;
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if wait > Duration::ZERO && !shared.scout_now.load(Ordering::Relaxed) {
             let nap = Duration::from_millis(50);
             std::thread::sleep(nap);
@@ -419,6 +434,10 @@ fn listen(shared: &Shared) {
     let mut fed_until = 0.0f64;
     while !shared.quit.load(Ordering::Relaxed) {
         let target = lock(&shared.target).clone();
+        if target == Target::None && shared.asleep.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if target == Target::None {
             fill_silence(shared, &mut analyzer, &mut fed_until);
             std::thread::sleep(Duration::from_millis(15));

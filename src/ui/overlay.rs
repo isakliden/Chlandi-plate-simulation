@@ -6,7 +6,7 @@ use super::widgets::{card, elided, heading, segments, strip, toggle, IconButton,
 use super::tabs;
 use crate::audio::analysis::BARS;
 use crate::audio::capture::{Lists, State, Status};
-use crate::presets::store::{Preset, Settings, ALL_SCREENS};
+use crate::presets::store::{Preset, Settings, ALL_SCREENS, EACH_SCREEN};
 use crate::sim::look::{Look, Pattern};
 use egui::{pos2, vec2, Align2, Area, Color32, CursorIcon, Id, Margin, Order, Rect, Sense, Ui, WidgetInfo, Role};
 use std::time::Instant;
@@ -30,6 +30,8 @@ pub enum Action {
     WallpaperOn(String),
     Record,
     Performance,
+    /// Open together with Windows, or not.
+    Startup(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub enum Tab {
     Sound,
     Motion,
     Look,
+    App,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +65,7 @@ pub struct View<'a> {
     pub presence: f32,
     pub fullscreen: bool,
     pub wallpaper: bool,
+    pub at_startup: bool,
     pub monitors: &'a [String],
     /// Where to put the controls when the window covers several monitors.
     pub screen: Option<Rect>,
@@ -309,7 +313,7 @@ impl UiState {
                     ui.set_width(PAGE + 10.0);
                     // Otherwise it stays as high as the page shown before.
                     ui.set_max_height(height - 28.0);
-                    let tabs = [(Tab::Sound, "Sound"), (Tab::Motion, "Motion"), (Tab::Look, "Look")];
+                    let tabs = [(Tab::Sound, "Sound"), (Tab::Motion, "Motion"), (Tab::Look, "Look"), (Tab::App, "App")];
                     ui.scope(|ui| {
                         ui.set_max_width(PAGE);
                         segments(ui, &tabs, &mut self.tab, accent);
@@ -422,11 +426,11 @@ impl UiState {
     fn wallpaper_box(&mut self, ui: &mut Ui, view: &View, actions: &mut Vec<Action>, accent: Color32) {
         ui.set_width(280.0);
         heading(ui, "Show behind the desktop icons on");
-        let all = ALL_SCREENS.to_owned();
-        for name in view.monitors.iter().chain(std::iter::once(&all)) {
-            let chosen = view.wallpaper && view.settings.wallpaper_monitor.as_ref() == Some(name);
+        let monitors = view.monitors.iter().map(|m| (m.as_str(), m.as_str()));
+        for (place, name) in monitors.chain([(EACH_SCREEN, "Same picture on every screen"), (ALL_SCREENS, "One picture across all screens")]) {
+            let chosen = view.wallpaper && view.settings.wallpaper_monitor.as_deref() == Some(place);
             if (super::widgets::Row { icon: icon::WALLPAPER, name, chosen, level: None }).ui(ui, accent).clicked() {
-                actions.push(if chosen { Action::Wallpaper } else { Action::WallpaperOn(name.clone()) });
+                actions.push(if chosen { Action::Wallpaper } else { Action::WallpaperOn(place.to_owned()) });
                 self.popup = None;
             }
         }
@@ -596,6 +600,7 @@ mod tests {
                     presence: 1.0,
                     fullscreen: false,
                     wallpaper: false,
+                    at_startup: false,
                     monitors: &monitors,
                     screen: None,
                     recording: None,
@@ -623,6 +628,7 @@ mod tests {
     const WALLPAPER: (f32, f32) = (887.0, 795.0);
     /// The last row of an open menu.
     const LAST: (f32, f32) = (750.0, 730.0);
+    const LAST_BUT_ONE: (f32, f32) = (750.0, 698.0);
 
     #[test]
     fn performance_button() {
@@ -630,10 +636,17 @@ mod tests {
     }
 
     #[test]
+    fn startup_switch() {
+        let (settings, app_page, switch) = ((1001.0, 795.0), (1428.0, 52.0), (1448.0, 94.0));
+        assert!(matches!(click(&["Only"], &[settings, app_page, switch])[..], [Action::Startup(true)]));
+    }
+
+    #[test]
     fn menus_offer_all_screens() {
         let two = ["Left", "Right"];
         assert!(matches!(click(&two, &[FULLSCREEN, LAST])[..], [Action::FullscreenOn { all: true }]));
         assert!(matches!(&click(&two, &[WALLPAPER, LAST])[..], [Action::WallpaperOn(name)] if name == ALL_SCREENS));
+        assert!(matches!(&click(&two, &[WALLPAPER, LAST_BUT_ONE])[..], [Action::WallpaperOn(name)] if name == EACH_SCREEN));
         // With one monitor there is nothing to choose.
         assert!(matches!(click(&["Only"], &[FULLSCREEN])[..], [Action::Fullscreen]));
         assert!(matches!(click(&["Only"], &[WALLPAPER])[..], [Action::Wallpaper]));

@@ -1,4 +1,4 @@
-//! Putting a window behind the desktop icons, and knowing when nobody can see it.
+//! Putting a window behind the desktop icons.
 //!
 //! Windows has no official way to do this. The desktop window ("Progman") is
 //! asked to split into icons and background. Up to Windows 11 23H2 the
@@ -12,8 +12,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, MapWindowPoints};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -125,51 +124,4 @@ pub fn repaint_desktop() {
 /// False after Explorer restarted and took the window with it.
 pub fn alive(window: isize) -> bool {
     unsafe { IsWindow(Some(HWND(window as *mut _))).as_bool() }
-}
-
-struct Search {
-    area: RECT,
-    covered: bool,
-}
-
-/// Whether some program fills this part of the screen, so the wallpaper
-/// cannot be seen. A strip as high as a taskbar does not count as visible.
-pub fn covered(area: [i32; 4]) -> bool {
-    unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
-        let search = &mut *(search.0 as *mut Search);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return true.into();
-        }
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        // Overlays of game launchers and the like are see-through.
-        if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
-            return true.into();
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() {
-            return true.into();
-        }
-        const TASKBAR: i32 = 80;
-        let a = &search.area;
-        let fills = r.left <= a.left && r.right >= a.right && r.top <= a.top + TASKBAR && r.bottom >= a.bottom - TASKBAR;
-        if !fills {
-            return true.into();
-        }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-        let mut class = [0u16; 32];
-        let n = GetClassNameW(hwnd, &mut class) as usize;
-        let class = String::from_utf16_lossy(&class[..n]);
-        if cloaked != 0 || class == "Progman" || class == "WorkerW" {
-            return true.into();
-        }
-        search.covered = true;
-        false.into()
-    }
-    let [x, y, w, h] = area;
-    let mut search = Search { area: RECT { left: x, top: y, right: x + w, bottom: y + h }, covered: false };
-    unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut _ as isize));
-    }
-    search.covered
 }

@@ -54,6 +54,8 @@ struct Sized {
     trails: [wgpu::TextureView; 2],
     /// Which trail texture holds the newest picture.
     newest: usize,
+    /// No older picture to blend with yet.
+    first: bool,
     glow_sizes: Vec<[u32; 2]>,
     glows: [Glow; 2],
     /// The version of the glow that belongs to the newest picture.
@@ -318,6 +320,7 @@ impl Scene {
             }),
             trail_groups: [0, 1].map(|version| [trail_group(version, 0, 1), trail_group(version, 1, 0)]),
             newest: 0,
+            first: true,
             glow_sizes,
             glows,
             glow_shown: 0,
@@ -333,7 +336,12 @@ impl Scene {
     /// Returns the timer slot to pass to [`GpuTimer::collect`] after submitting.
     pub fn simulate(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, plan: &Plan) -> Option<usize> {
         let s = self.sized.as_mut()?;
-        gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&plan.frame));
+        let mut frame = plan.frame;
+        if std::mem::take(&mut s.first) {
+            // Blending with nothing would show as a dark blink.
+            frame.trail_keep = 0.0;
+        }
+        gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
         let tiles = |[w, h]: [u32; 2]| (w.div_ceil(8), h.div_ceil(8));
         let batches = plan.frame.grains.min((self.grains.size() / GRAIN) as u32).div_ceil(256);
         // Each version leaves the light buffer empty, so switching is free.
