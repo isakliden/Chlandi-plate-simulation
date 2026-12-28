@@ -1,3 +1,4 @@
-pub mod dsp;
-pub mod engine;
-pub mod wasapi;
+pub mod analysis;
+pub mod capture;
+mod filters;
+pub mod testtrack;
